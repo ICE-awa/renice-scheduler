@@ -1,0 +1,57 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: renice-scheduler-etcd
+  namespace: renice-scheduler
+spec:
+  selector:
+    app: renice-scheduler-etcd
+  ports:
+    - name: client
+      port: 2379
+      targetPort: 2379
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: renice-scheduler-etcd
+  namespace: renice-scheduler
+spec:
+  serviceName: renice-scheduler-etcd
+  replicas: 1
+  selector:
+    matchLabels:
+      app: renice-scheduler-etcd
+  template:
+    metadata:
+      labels:
+        app: renice-scheduler-etcd
+    spec:
+      containers:
+        - name: etcd
+          image: rancher/etcd:v3.4.13
+          command: ["etcd"]
+          args:
+            - --name=renice-scheduler-etcd-0
+            - --data-dir=/var/lib/etcd
+            - --listen-client-urls=http://0.0.0.0:2379
+            - --advertise-client-urls=http://renice-scheduler-etcd:2379
+            - --listen-peer-urls=http://0.0.0.0:2380
+            - --initial-advertise-peer-urls=http://renice-scheduler-etcd-0.renice-scheduler-etcd:2380
+            - --initial-cluster=renice-scheduler-etcd-0=http://renice-scheduler-etcd-0.renice-scheduler-etcd:2380
+            - --initial-cluster-state=new
+          ports:
+            - containerPort: 2379
+            - containerPort: 2380
+          volumeMounts:
+            - name: etcd-data
+              mountPath: /var/lib/etcd
+  volumeClaimTemplates:
+    - metadata:
+        name: etcd-data
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 1Gi
