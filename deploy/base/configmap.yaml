@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: renice-scheduler-config
+  namespace: renice-scheduler
+data:
+  SERVER_MODE: "dev"
+  ETCD_ENDPOINTS: "http://renice-scheduler-etcd:2379"

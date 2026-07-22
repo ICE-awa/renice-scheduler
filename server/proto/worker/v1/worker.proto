@@ -1,0 +1,57 @@
+syntax = "proto3";
+
+package worker.v1;
+
+option go_package = "github.com/ICE-awa/renice-scheduler/gen/worker/v1;workerv1";
+
+enum WorkerState {
+  WORKER_STATE_UNSPECIFIED = 0;
+  WORKER_STATE_IDLE = 1;
+  WORKER_STATE_BUSY = 2;
+}
+
+message Task {
+  string task_id = 1;
+  string type = 2;
+  bytes payload = 3;
+}
+
+message HeartBeat {
+  WorkerState state = 1;
+  string current_task = 2;
+}
+
+enum TaskResultStatus {
+  TASK_RESULT_STATUS_UNSPECIFIED = 0;
+  TASK_RESULT_STATUS_COMPLETED = 1;
+  TASK_RESULT_STATUS_REJECTED = 2;
+  TASK_RESULT_STATUS_FAILED = 3;
+  TASK_RESULT_STATUS_TIMEOUT = 4;
+}
+
+message TaskResult {
+  string task_id = 1;
+  bool success = 2;
+  bytes output = 3;
+  string error = 4;
+  TaskResultStatus status = 5;
+}
+
+message SchedulerMessage {
+  oneof body {
+    Task task = 1;
+    string cancel = 2;
+  }
+}
+
+message WorkerMessage {
+  string worker_id = 1;
+  oneof body {
+    HeartBeat heartbeat = 2;
+    TaskResult result = 3;
+  }
+}
+
+service WorkerService {
+  rpc Connect(stream SchedulerMessage) returns (stream WorkerMessage);
+}
