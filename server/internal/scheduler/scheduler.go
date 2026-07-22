@@ -56,6 +56,10 @@ func (s *Scheduler) Close() {
 	s.client.Close()
 }
 
+/*
+循环建立 Session，当旧 Session 过期时重新选举并等待
+当父 context cancel 后会退出
+*/
 func (s *Scheduler) Run(ctx context.Context) error {
 	for {
 		session, err := concurrency.NewSession(
@@ -104,6 +108,10 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	}
 }
 
+/*
+持续 watch 已有 workers，并定时发送任务
+当父 context cancel 后会停止
+*/
 func (s *Scheduler) runLeader(ctx context.Context, session *concurrency.Session) error {
 	leaderCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -158,6 +166,9 @@ func (s *Scheduler) runLeader(ctx context.Context, session *concurrency.Session)
 	}
 }
 
+/*
+删除所有已有的 workers
+*/
 func (s *Scheduler) clearWorkers() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -168,6 +179,9 @@ func (s *Scheduler) clearWorkers() {
 	}
 }
 
+/*
+分发任务，同时记录当前 worker 的任务与状态
+*/
 func (s *Scheduler) Dispatch(ctx context.Context, task *workerv1.Task) error {
 	s.mu.Lock()
 	wc := s.pickIdleWorker(ctx)
@@ -193,6 +207,9 @@ func (s *Scheduler) Dispatch(ctx context.Context, task *workerv1.Task) error {
 	return nil
 }
 
+/*
+选取目前为空闲状态的 worker
+*/
 func (s *Scheduler) pickIdleWorker(ctx context.Context) *workerConn {
 	for _, wc := range s.workers {
 		if wc.state == workerv1.WorkerState_WORKER_STATE_IDLE {
@@ -203,38 +220,140 @@ func (s *Scheduler) pickIdleWorker(ctx context.Context) *workerConn {
 	return nil
 }
 
-func (s *Scheduler) watchWorkers(ctx context.Context) {
-	resp, err := s.client.Get(ctx, "/workers/", clientv3.WithPrefix())
-	if err != nil {
-		slog.Warn("failed to get existing workers",
-			slog.String("err", err.Error()),
-		)
-	} else {
-		for _, kv := range resp.Kvs {
-			s.addWorker(ctx, string(kv.Key), string(kv.Value))
-		}
-	}
+/*
+等待 delay 时间段，若 context 先结束则返回 false
+*/
+func waitRetry(ctx context.Context, delay time.Duration) bool {
+	ticker := time.NewTicker(delay)
+	defer ticker.Stop()
 
-	watchCh := s.client.Watch(ctx, "/workers/", clientv3.WithPrefix())
-	for resp := range watchCh {
-		for _, event := range resp.Events {
-			key := string(event.Kv.Key)
-			switch event.Type {
-			case mvccpb.PUT:
-				s.addWorker(ctx, key, string(event.Kv.Value))
-			case mvccpb.DELETE:
-				s.removeWorkerByKey(key)
+	select {
+	case <-ctx.Done():
+		return false
+	case <-ticker.C:
+		return true
+	}
+}
+
+/*
+持续 watch etcd 中的 workers
+*/
+func (s *Scheduler) watchWorkers(ctx context.Context) {
+	for {
+		revision, err := s.syncWorkers(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
 			}
+			slog.Warn("failed to sync workers",
+				slog.String("error", err.Error()),
+			)
+			if !waitRetry(ctx, time.Second) {
+				return
+			}
+			continue
+		}
+
+		watchCh := s.client.Watch(
+			ctx,
+			"/workers/",
+			clientv3.WithPrefix(),
+			clientv3.WithRev(revision+1),
+		)
+
+		retryWithBackoff := true
+
+		for watchResp := range watchCh {
+			if watchResp.Canceled {
+				if ctx.Err() != nil {
+					return
+				}
+
+				slog.Warn("worker watch cancelled, resyncing",
+					slog.Int64("compact_revision", watchResp.CompactRevision),
+					slog.String("error", watchResp.Err().Error()),
+				)
+
+				if watchResp.CompactRevision != 0 {
+					retryWithBackoff = false
+				}
+				break
+			}
+
+			for _, event := range watchResp.Events {
+				key := string(event.Kv.Key)
+				switch event.Type {
+				case mvccpb.PUT:
+					s.addWorker(ctx, key, string(event.Kv.Value))
+				case mvccpb.DELETE:
+					s.removeWorkerByKey(key)
+				}
+			}
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if retryWithBackoff && !waitRetry(ctx, time.Second) {
+			return
 		}
 	}
 }
 
+/*
+get 当前已有 workers 并创建一个快照，防止旧 wc 影响现有的 workers 快照
+*/
+func (s *Scheduler) syncWorkers(ctx context.Context) (int64, error) {
+	resp, err := s.client.Get(
+		ctx,
+		"/workers/",
+		clientv3.WithPrefix(),
+	)
+	if err != nil {
+		return 0, err
+	}
+
+	snapshot := make(map[string]struct{}, len(resp.Kvs))
+	for _, kv := range resp.Kvs {
+		key := string(kv.Key)
+		snapshot[key] = struct{}{}
+		s.addWorker(ctx, key, string(kv.Value))
+	}
+
+	s.removeWorkerFromSnapshot(snapshot)
+	return resp.Header.Revision, nil
+}
+
+/*
+删除快照中已不存在的 Worker
+*/
+func (s *Scheduler) removeWorkerFromSnapshot(snapshot map[string]struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for key, worker := range s.workers {
+		if _, exists := snapshot[key]; exists {
+			continue
+		}
+
+		_ = worker.conn.Close()
+		delete(s.workers, key)
+	}
+}
+
+/*
+同已有的 worker 进行连接，记录至 wc 中
+*/
 func (s *Scheduler) addWorker(ctx context.Context, key string, addr string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if _, exists := s.workers[key]; exists {
-		return
+	if current, exists := s.workers[key]; exists {
+		if current.addr == addr {
+			return
+		}
+
+		_ = current.conn.Close()
+		delete(s.workers, key)
 	}
 
 	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -267,6 +386,9 @@ func (s *Scheduler) addWorker(ctx context.Context, key string, addr string) {
 	go s.handleWorkerStream(key, s.workers[key], stream)
 }
 
+/*
+接收 Worker 发来的心跳与 Result 并处理
+*/
 func (s *Scheduler) handleWorkerStream(key string, worker *workerConn, stream workerv1.WorkerService_ConnectClient) {
 	for {
 		msg, err := stream.Recv()
@@ -306,6 +428,9 @@ func (s *Scheduler) handleWorkerStream(key string, worker *workerConn, stream wo
 	}
 }
 
+/*
+跟据 key 与 wc 精确删除 worker，防止误删同 key 但不同的 wc
+*/
 func (s *Scheduler) removeWorker(key string, expected *workerConn) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -319,6 +444,9 @@ func (s *Scheduler) removeWorker(key string, expected *workerConn) {
 	}
 }
 
+/*
+通过 key 删除 worker
+*/
 func (s *Scheduler) removeWorkerByKey(key string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
