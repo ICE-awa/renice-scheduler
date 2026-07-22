@@ -21,11 +21,20 @@ message HeartBeat {
   string current_task = 2;
 }
 
+enum TaskResultStatus {
+  TASK_RESULT_STATUS_UNSPECIFIED = 0;
+  TASK_RESULT_STATUS_COMPLETED = 1;
+  TASK_RESULT_STATUS_REJECTED = 2;
+  TASK_RESULT_STATUS_FAILED = 3;
+  TASK_RESULT_STATUS_TIMEOUT = 4;
+}
+
 message TaskResult {
   string task_id = 1;
   bool success = 2;
   bytes output = 3;
   string error = 4;
+  TaskResultStatus status = 5;
 }
 
 message SchedulerMessage {

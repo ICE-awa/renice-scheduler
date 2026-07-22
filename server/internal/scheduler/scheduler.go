@@ -2,6 +2,11 @@ package scheduler
 
 import (
 	"context"
+	"log"
+	"log/slog"
+	"sync"
+	"time"
+
 	workerv1 "github.com/ICE-awa/renice-scheduler/gen/worker/v1"
 	"github.com/ICE-awa/renice-scheduler/internal/consts"
 	"github.com/google/uuid"
@@ -10,17 +15,14 @@ import (
 	"go.etcd.io/etcd/client/v3/concurrency"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
-	"log"
-	"log/slog"
-	"sync"
-	"time"
 )
 
 type workerConn struct {
-	addr   string
-	conn   *grpc.ClientConn
-	state  workerv1.WorkerState
-	stream workerv1.WorkerService_ConnectClient
+	addr        string
+	conn        *grpc.ClientConn
+	state       workerv1.WorkerState
+	currentTask string
+	stream      workerv1.WorkerService_ConnectClient
 }
 
 type Scheduler struct {
@@ -106,6 +108,7 @@ func (s *Scheduler) Dispatch(ctx context.Context, task *workerv1.Task) error {
 	}
 
 	wc.state = workerv1.WorkerState_WORKER_STATE_BUSY
+	wc.currentTask = task.TaskId
 	s.mu.Unlock()
 
 	err := wc.stream.Send(&workerv1.SchedulerMessage{
@@ -216,7 +219,14 @@ func (s *Scheduler) handleWorkerStream(key string, stream workerv1.WorkerService
 			)
 		case *workerv1.WorkerMessage_Result:
 			s.mu.Lock()
-			s.workers[key].state = workerv1.WorkerState_WORKER_STATE_IDLE
+			wc, exists := s.workers[key]
+			if exists {
+				if body.Result.Status == workerv1.TaskResultStatus_TASK_RESULT_STATUS_COMPLETED &&
+					wc.currentTask == body.Result.TaskId {
+					wc.state = workerv1.WorkerState_WORKER_STATE_IDLE
+					wc.currentTask = ""
+				}
+			}
 			s.mu.Unlock()
 			slog.Info("[result]",
 				slog.String("worker_id", msg.WorkerId),

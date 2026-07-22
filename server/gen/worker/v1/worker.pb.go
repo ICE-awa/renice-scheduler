@@ -2,9 +2,9 @@
 // versions:
 // 	protoc-gen-go v1.36.11
 // 	protoc        v3.20.3
-// source: proto/worker/v1/worker.proto
+// source: worker/v1/worker.proto
 
-package v1
+package workerv1
 
 import (
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
@@ -54,11 +54,11 @@ func (x WorkerState) String() string {
 }
 
 func (WorkerState) Descriptor() protoreflect.EnumDescriptor {
-	return file_proto_worker_v1_worker_proto_enumTypes[0].Descriptor()
+	return file_worker_v1_worker_proto_enumTypes[0].Descriptor()
 }
 
 func (WorkerState) Type() protoreflect.EnumType {
-	return &file_proto_worker_v1_worker_proto_enumTypes[0]
+	return &file_worker_v1_worker_proto_enumTypes[0]
 }
 
 func (x WorkerState) Number() protoreflect.EnumNumber {
@@ -67,7 +67,62 @@ func (x WorkerState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use WorkerState.Descriptor instead.
 func (WorkerState) EnumDescriptor() ([]byte, []int) {
-	return file_proto_worker_v1_worker_proto_rawDescGZIP(), []int{0}
+	return file_worker_v1_worker_proto_rawDescGZIP(), []int{0}
+}
+
+type TaskResultStatus int32
+
+const (
+	TaskResultStatus_TASK_RESULT_STATUS_UNSPECIFIED TaskResultStatus = 0
+	TaskResultStatus_TASK_RESULT_STATUS_COMPLETED   TaskResultStatus = 1
+	TaskResultStatus_TASK_RESULT_STATUS_REJECTED    TaskResultStatus = 2
+	TaskResultStatus_TASK_RESULT_STATUS_FAILED      TaskResultStatus = 3
+	TaskResultStatus_TASK_RESULT_STATUS_TIMEOUT     TaskResultStatus = 4
+)
+
+// Enum value maps for TaskResultStatus.
+var (
+	TaskResultStatus_name = map[int32]string{
+		0: "TASK_RESULT_STATUS_UNSPECIFIED",
+		1: "TASK_RESULT_STATUS_COMPLETED",
+		2: "TASK_RESULT_STATUS_REJECTED",
+		3: "TASK_RESULT_STATUS_FAILED",
+		4: "TASK_RESULT_STATUS_TIMEOUT",
+	}
+	TaskResultStatus_value = map[string]int32{
+		"TASK_RESULT_STATUS_UNSPECIFIED": 0,
+		"TASK_RESULT_STATUS_COMPLETED":   1,
+		"TASK_RESULT_STATUS_REJECTED":    2,
+		"TASK_RESULT_STATUS_FAILED":      3,
+		"TASK_RESULT_STATUS_TIMEOUT":     4,
+	}
+)
+
+func (x TaskResultStatus) Enum() *TaskResultStatus {
+	p := new(TaskResultStatus)
+	*p = x
+	return p
+}
+
+func (x TaskResultStatus) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (TaskResultStatus) Descriptor() protoreflect.EnumDescriptor {
+	return file_worker_v1_worker_proto_enumTypes[1].Descriptor()
+}
+
+func (TaskResultStatus) Type() protoreflect.EnumType {
+	return &file_worker_v1_worker_proto_enumTypes[1]
+}
+
+func (x TaskResultStatus) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use TaskResultStatus.Descriptor instead.
+func (TaskResultStatus) EnumDescriptor() ([]byte, []int) {
+	return file_worker_v1_worker_proto_rawDescGZIP(), []int{1}
 }
 
 type Task struct {
@@ -81,7 +136,7 @@ type Task struct {
 
 func (x *Task) Reset() {
 	*x = Task{}
-	mi := &file_proto_worker_v1_worker_proto_msgTypes[0]
+	mi := &file_worker_v1_worker_proto_msgTypes[0]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -93,7 +148,7 @@ func (x *Task) String() string {
 func (*Task) ProtoMessage() {}
 
 func (x *Task) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_worker_v1_worker_proto_msgTypes[0]
+	mi := &file_worker_v1_worker_proto_msgTypes[0]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -106,7 +161,7 @@ func (x *Task) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Task.ProtoReflect.Descriptor instead.
 func (*Task) Descriptor() ([]byte, []int) {
-	return file_proto_worker_v1_worker_proto_rawDescGZIP(), []int{0}
+	return file_worker_v1_worker_proto_rawDescGZIP(), []int{0}
 }
 
 func (x *Task) GetTaskId() string {
@@ -140,7 +195,7 @@ type HeartBeat struct {
 
 func (x *HeartBeat) Reset() {
 	*x = HeartBeat{}
-	mi := &file_proto_worker_v1_worker_proto_msgTypes[1]
+	mi := &file_worker_v1_worker_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -152,7 +207,7 @@ func (x *HeartBeat) String() string {
 func (*HeartBeat) ProtoMessage() {}
 
 func (x *HeartBeat) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_worker_v1_worker_proto_msgTypes[1]
+	mi := &file_worker_v1_worker_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -165,7 +220,7 @@ func (x *HeartBeat) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HeartBeat.ProtoReflect.Descriptor instead.
 func (*HeartBeat) Descriptor() ([]byte, []int) {
-	return file_proto_worker_v1_worker_proto_rawDescGZIP(), []int{1}
+	return file_worker_v1_worker_proto_rawDescGZIP(), []int{1}
 }
 
 func (x *HeartBeat) GetState() WorkerState {
@@ -188,13 +243,14 @@ type TaskResult struct {
 	Success       bool                   `protobuf:"varint,2,opt,name=success,proto3" json:"success,omitempty"`
 	Output        []byte                 `protobuf:"bytes,3,opt,name=output,proto3" json:"output,omitempty"`
 	Error         string                 `protobuf:"bytes,4,opt,name=error,proto3" json:"error,omitempty"`
+	Status        TaskResultStatus       `protobuf:"varint,5,opt,name=status,proto3,enum=worker.v1.TaskResultStatus" json:"status,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *TaskResult) Reset() {
 	*x = TaskResult{}
-	mi := &file_proto_worker_v1_worker_proto_msgTypes[2]
+	mi := &file_worker_v1_worker_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -206,7 +262,7 @@ func (x *TaskResult) String() string {
 func (*TaskResult) ProtoMessage() {}
 
 func (x *TaskResult) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_worker_v1_worker_proto_msgTypes[2]
+	mi := &file_worker_v1_worker_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -219,7 +275,7 @@ func (x *TaskResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TaskResult.ProtoReflect.Descriptor instead.
 func (*TaskResult) Descriptor() ([]byte, []int) {
-	return file_proto_worker_v1_worker_proto_rawDescGZIP(), []int{2}
+	return file_worker_v1_worker_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *TaskResult) GetTaskId() string {
@@ -250,6 +306,13 @@ func (x *TaskResult) GetError() string {
 	return ""
 }
 
+func (x *TaskResult) GetStatus() TaskResultStatus {
+	if x != nil {
+		return x.Status
+	}
+	return TaskResultStatus_TASK_RESULT_STATUS_UNSPECIFIED
+}
+
 type SchedulerMessage struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Types that are valid to be assigned to Body:
@@ -263,7 +326,7 @@ type SchedulerMessage struct {
 
 func (x *SchedulerMessage) Reset() {
 	*x = SchedulerMessage{}
-	mi := &file_proto_worker_v1_worker_proto_msgTypes[3]
+	mi := &file_worker_v1_worker_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -275,7 +338,7 @@ func (x *SchedulerMessage) String() string {
 func (*SchedulerMessage) ProtoMessage() {}
 
 func (x *SchedulerMessage) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_worker_v1_worker_proto_msgTypes[3]
+	mi := &file_worker_v1_worker_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -288,7 +351,7 @@ func (x *SchedulerMessage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SchedulerMessage.ProtoReflect.Descriptor instead.
 func (*SchedulerMessage) Descriptor() ([]byte, []int) {
-	return file_proto_worker_v1_worker_proto_rawDescGZIP(), []int{3}
+	return file_worker_v1_worker_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *SchedulerMessage) GetBody() isSchedulerMessage_Body {
@@ -346,7 +409,7 @@ type WorkerMessage struct {
 
 func (x *WorkerMessage) Reset() {
 	*x = WorkerMessage{}
-	mi := &file_proto_worker_v1_worker_proto_msgTypes[4]
+	mi := &file_worker_v1_worker_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -358,7 +421,7 @@ func (x *WorkerMessage) String() string {
 func (*WorkerMessage) ProtoMessage() {}
 
 func (x *WorkerMessage) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_worker_v1_worker_proto_msgTypes[4]
+	mi := &file_worker_v1_worker_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -371,7 +434,7 @@ func (x *WorkerMessage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkerMessage.ProtoReflect.Descriptor instead.
 func (*WorkerMessage) Descriptor() ([]byte, []int) {
-	return file_proto_worker_v1_worker_proto_rawDescGZIP(), []int{4}
+	return file_worker_v1_worker_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *WorkerMessage) GetWorkerId() string {
@@ -422,24 +485,25 @@ func (*WorkerMessage_Heartbeat) isWorkerMessage_Body() {}
 
 func (*WorkerMessage_Result) isWorkerMessage_Body() {}
 
-var File_proto_worker_v1_worker_proto protoreflect.FileDescriptor
+var File_worker_v1_worker_proto protoreflect.FileDescriptor
 
-const file_proto_worker_v1_worker_proto_rawDesc = "" +
+const file_worker_v1_worker_proto_rawDesc = "" +
 	"\n" +
-	"\x1cproto/worker/v1/worker.proto\x12\tworker.v1\"M\n" +
+	"\x16worker/v1/worker.proto\x12\tworker.v1\"M\n" +
 	"\x04Task\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x12\x18\n" +
 	"\apayload\x18\x03 \x01(\fR\apayload\"\\\n" +
 	"\tHeartBeat\x12,\n" +
 	"\x05state\x18\x01 \x01(\x0e2\x16.worker.v1.WorkerStateR\x05state\x12!\n" +
-	"\fcurrent_task\x18\x02 \x01(\tR\vcurrentTask\"m\n" +
+	"\fcurrent_task\x18\x02 \x01(\tR\vcurrentTask\"\xa2\x01\n" +
 	"\n" +
 	"TaskResult\x12\x17\n" +
 	"\atask_id\x18\x01 \x01(\tR\x06taskId\x12\x18\n" +
 	"\asuccess\x18\x02 \x01(\bR\asuccess\x12\x16\n" +
 	"\x06output\x18\x03 \x01(\fR\x06output\x12\x14\n" +
-	"\x05error\x18\x04 \x01(\tR\x05error\"[\n" +
+	"\x05error\x18\x04 \x01(\tR\x05error\x123\n" +
+	"\x06status\x18\x05 \x01(\x0e2\x1b.worker.v1.TaskResultStatusR\x06status\"[\n" +
 	"\x10SchedulerMessage\x12%\n" +
 	"\x04task\x18\x01 \x01(\v2\x0f.worker.v1.TaskH\x00R\x04task\x12\x18\n" +
 	"\x06cancel\x18\x02 \x01(\tH\x00R\x06cancelB\x06\n" +
@@ -452,56 +516,64 @@ const file_proto_worker_v1_worker_proto_rawDesc = "" +
 	"\vWorkerState\x12\x1c\n" +
 	"\x18WORKER_STATE_UNSPECIFIED\x10\x00\x12\x15\n" +
 	"\x11WORKER_STATE_IDLE\x10\x01\x12\x15\n" +
-	"\x11WORKER_STATE_BUSY\x10\x022U\n" +
+	"\x11WORKER_STATE_BUSY\x10\x02*\xb8\x01\n" +
+	"\x10TaskResultStatus\x12\"\n" +
+	"\x1eTASK_RESULT_STATUS_UNSPECIFIED\x10\x00\x12 \n" +
+	"\x1cTASK_RESULT_STATUS_COMPLETED\x10\x01\x12\x1f\n" +
+	"\x1bTASK_RESULT_STATUS_REJECTED\x10\x02\x12\x1d\n" +
+	"\x19TASK_RESULT_STATUS_FAILED\x10\x03\x12\x1e\n" +
+	"\x1aTASK_RESULT_STATUS_TIMEOUT\x10\x042U\n" +
 	"\rWorkerService\x12D\n" +
 	"\aConnect\x12\x1b.worker.v1.SchedulerMessage\x1a\x18.worker.v1.WorkerMessage(\x010\x01B<Z:github.com/ICE-awa/renice-scheduler/gen/worker/v1;workerv1b\x06proto3"
 
 var (
-	file_proto_worker_v1_worker_proto_rawDescOnce sync.Once
-	file_proto_worker_v1_worker_proto_rawDescData []byte
+	file_worker_v1_worker_proto_rawDescOnce sync.Once
+	file_worker_v1_worker_proto_rawDescData []byte
 )
 
-func file_proto_worker_v1_worker_proto_rawDescGZIP() []byte {
-	file_proto_worker_v1_worker_proto_rawDescOnce.Do(func() {
-		file_proto_worker_v1_worker_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_proto_worker_v1_worker_proto_rawDesc), len(file_proto_worker_v1_worker_proto_rawDesc)))
+func file_worker_v1_worker_proto_rawDescGZIP() []byte {
+	file_worker_v1_worker_proto_rawDescOnce.Do(func() {
+		file_worker_v1_worker_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_worker_v1_worker_proto_rawDesc), len(file_worker_v1_worker_proto_rawDesc)))
 	})
-	return file_proto_worker_v1_worker_proto_rawDescData
+	return file_worker_v1_worker_proto_rawDescData
 }
 
-var file_proto_worker_v1_worker_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_proto_worker_v1_worker_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
-var file_proto_worker_v1_worker_proto_goTypes = []any{
+var file_worker_v1_worker_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
+var file_worker_v1_worker_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
+var file_worker_v1_worker_proto_goTypes = []any{
 	(WorkerState)(0),         // 0: worker.v1.WorkerState
-	(*Task)(nil),             // 1: worker.v1.Task
-	(*HeartBeat)(nil),        // 2: worker.v1.HeartBeat
-	(*TaskResult)(nil),       // 3: worker.v1.TaskResult
-	(*SchedulerMessage)(nil), // 4: worker.v1.SchedulerMessage
-	(*WorkerMessage)(nil),    // 5: worker.v1.WorkerMessage
+	(TaskResultStatus)(0),    // 1: worker.v1.TaskResultStatus
+	(*Task)(nil),             // 2: worker.v1.Task
+	(*HeartBeat)(nil),        // 3: worker.v1.HeartBeat
+	(*TaskResult)(nil),       // 4: worker.v1.TaskResult
+	(*SchedulerMessage)(nil), // 5: worker.v1.SchedulerMessage
+	(*WorkerMessage)(nil),    // 6: worker.v1.WorkerMessage
 }
-var file_proto_worker_v1_worker_proto_depIdxs = []int32{
+var file_worker_v1_worker_proto_depIdxs = []int32{
 	0, // 0: worker.v1.HeartBeat.state:type_name -> worker.v1.WorkerState
-	1, // 1: worker.v1.SchedulerMessage.task:type_name -> worker.v1.Task
-	2, // 2: worker.v1.WorkerMessage.heartbeat:type_name -> worker.v1.HeartBeat
-	3, // 3: worker.v1.WorkerMessage.result:type_name -> worker.v1.TaskResult
-	4, // 4: worker.v1.WorkerService.Connect:input_type -> worker.v1.SchedulerMessage
-	5, // 5: worker.v1.WorkerService.Connect:output_type -> worker.v1.WorkerMessage
-	5, // [5:6] is the sub-list for method output_type
-	4, // [4:5] is the sub-list for method input_type
-	4, // [4:4] is the sub-list for extension type_name
-	4, // [4:4] is the sub-list for extension extendee
-	0, // [0:4] is the sub-list for field type_name
+	1, // 1: worker.v1.TaskResult.status:type_name -> worker.v1.TaskResultStatus
+	2, // 2: worker.v1.SchedulerMessage.task:type_name -> worker.v1.Task
+	3, // 3: worker.v1.WorkerMessage.heartbeat:type_name -> worker.v1.HeartBeat
+	4, // 4: worker.v1.WorkerMessage.result:type_name -> worker.v1.TaskResult
+	5, // 5: worker.v1.WorkerService.Connect:input_type -> worker.v1.SchedulerMessage
+	6, // 6: worker.v1.WorkerService.Connect:output_type -> worker.v1.WorkerMessage
+	6, // [6:7] is the sub-list for method output_type
+	5, // [5:6] is the sub-list for method input_type
+	5, // [5:5] is the sub-list for extension type_name
+	5, // [5:5] is the sub-list for extension extendee
+	0, // [0:5] is the sub-list for field type_name
 }
 
-func init() { file_proto_worker_v1_worker_proto_init() }
-func file_proto_worker_v1_worker_proto_init() {
-	if File_proto_worker_v1_worker_proto != nil {
+func init() { file_worker_v1_worker_proto_init() }
+func file_worker_v1_worker_proto_init() {
+	if File_worker_v1_worker_proto != nil {
 		return
 	}
-	file_proto_worker_v1_worker_proto_msgTypes[3].OneofWrappers = []any{
+	file_worker_v1_worker_proto_msgTypes[3].OneofWrappers = []any{
 		(*SchedulerMessage_Task)(nil),
 		(*SchedulerMessage_Cancel)(nil),
 	}
-	file_proto_worker_v1_worker_proto_msgTypes[4].OneofWrappers = []any{
+	file_worker_v1_worker_proto_msgTypes[4].OneofWrappers = []any{
 		(*WorkerMessage_Heartbeat)(nil),
 		(*WorkerMessage_Result)(nil),
 	}
@@ -509,18 +581,18 @@ func file_proto_worker_v1_worker_proto_init() {
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
-			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_worker_v1_worker_proto_rawDesc), len(file_proto_worker_v1_worker_proto_rawDesc)),
-			NumEnums:      1,
+			RawDescriptor: unsafe.Slice(unsafe.StringData(file_worker_v1_worker_proto_rawDesc), len(file_worker_v1_worker_proto_rawDesc)),
+			NumEnums:      2,
 			NumMessages:   5,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
-		GoTypes:           file_proto_worker_v1_worker_proto_goTypes,
-		DependencyIndexes: file_proto_worker_v1_worker_proto_depIdxs,
-		EnumInfos:         file_proto_worker_v1_worker_proto_enumTypes,
-		MessageInfos:      file_proto_worker_v1_worker_proto_msgTypes,
+		GoTypes:           file_worker_v1_worker_proto_goTypes,
+		DependencyIndexes: file_worker_v1_worker_proto_depIdxs,
+		EnumInfos:         file_worker_v1_worker_proto_enumTypes,
+		MessageInfos:      file_worker_v1_worker_proto_msgTypes,
 	}.Build()
-	File_proto_worker_v1_worker_proto = out.File
-	file_proto_worker_v1_worker_proto_goTypes = nil
-	file_proto_worker_v1_worker_proto_depIdxs = nil
+	File_worker_v1_worker_proto = out.File
+	file_worker_v1_worker_proto_goTypes = nil
+	file_worker_v1_worker_proto_depIdxs = nil
 }
