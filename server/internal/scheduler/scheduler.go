@@ -2,7 +2,7 @@ package scheduler
 
 import (
 	"context"
-	"log"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -25,12 +25,12 @@ type workerConn struct {
 	stream      workerv1.WorkerService_ConnectClient
 }
 
+var errLeaderSessionLost = errors.New("leader session lost")
+
 type Scheduler struct {
-	client   *clientv3.Client
-	session  *concurrency.Session
-	election *concurrency.Election
-	workers  map[string]*workerConn
-	mu       sync.Mutex
+	client  *clientv3.Client
+	workers map[string]*workerConn
+	mu      sync.Mutex
 }
 
 func NewScheduler(endpoints []string) (*Scheduler, error) {
@@ -41,18 +41,9 @@ func NewScheduler(endpoints []string) (*Scheduler, error) {
 		return nil, err
 	}
 
-	session, err := concurrency.NewSession(client, concurrency.WithTTL(5))
-	if err != nil {
-		return nil, err
-	}
-
-	election := concurrency.NewElection(session, "/election/scheduler")
-
 	return &Scheduler{
-		client:   client,
-		session:  session,
-		election: election,
-		workers:  make(map[string]*workerConn),
+		client:  client,
+		workers: make(map[string]*workerConn),
 	}, nil
 }
 
@@ -62,40 +53,118 @@ func (s *Scheduler) Close() {
 		wc.conn.Close()
 	}
 	s.mu.Unlock()
-	s.session.Close()
 	s.client.Close()
 }
 
 func (s *Scheduler) Run(ctx context.Context) error {
-	slog.Info("waiting as follower")
-	if err := s.election.Campaign(ctx, "scheduler"); err != nil {
+	for {
+		session, err := concurrency.NewSession(
+			s.client,
+			concurrency.WithTTL(5),
+		)
+		if err != nil {
+			return err
+		}
+
+		election := concurrency.NewElection(
+			session,
+			"/election/scheduler",
+		)
+
+		slog.Info("waiting as follower")
+		if err := election.Campaign(ctx, "scheduler"); err != nil {
+			session.Close()
+
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+
+			if errors.Is(err, concurrency.ErrSessionExpired) {
+				slog.Warn("session expired, retrying")
+				continue
+			}
+
+			return err
+		}
+		slog.Info("elected as leader")
+
+		err = s.runLeader(ctx, session)
+		session.Close()
+
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		if errors.Is(err, errLeaderSessionLost) {
+			slog.Warn("leader session lost, campaigning again")
+			continue
+		}
+
 		return err
 	}
-	log.Println("elected as leader")
+}
 
-	go s.watchWorkers(ctx)
+func (s *Scheduler) runLeader(ctx context.Context, session *concurrency.Session) error {
+	leaderCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	go func() {
+		select {
+		case <-session.Done():
+			cancel()
+		case <-leaderCtx.Done():
+		}
+	}()
+
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		s.watchWorkers(leaderCtx)
+	}()
+
+	defer func() {
+		cancel()
+		<-watchDone
+		s.clearWorkers()
+	}()
+
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
 
 	mockTask := &workerv1.Task{
 		TaskId:  "mock" + uuid.NewString(),
 		Type:    "mock",
 		Payload: make([]byte, 0),
 	}
-	ticker := time.NewTicker(5 * time.Second)
 
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 
+		case <-leaderCtx.Done():
+			if ctx.Err() == nil {
+				return errLeaderSessionLost
+			}
+			return ctx.Err()
+
 		case <-ticker.C:
-			go func() {
-				if err := s.Dispatch(ctx, mockTask); err != nil {
-					slog.Warn("failed to dispatch mock task",
-						slog.String("err", err.Error()),
-					)
-				}
-			}()
+			if err := s.Dispatch(leaderCtx, mockTask); err != nil {
+				slog.Warn("failed to dispatch mock task",
+					slog.String("err", err.Error()),
+				)
+			}
 		}
+	}
+}
+
+func (s *Scheduler) clearWorkers() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for key, worker := range s.workers {
+		_ = worker.conn.Close()
+		delete(s.workers, key)
 	}
 }
 
@@ -154,7 +223,7 @@ func (s *Scheduler) watchWorkers(ctx context.Context) {
 			case mvccpb.PUT:
 				s.addWorker(ctx, key, string(event.Kv.Value))
 			case mvccpb.DELETE:
-				s.removeWorker(key)
+				s.removeWorkerByKey(key)
 			}
 		}
 	}
@@ -195,10 +264,10 @@ func (s *Scheduler) addWorker(ctx context.Context, key string, addr string) {
 		slog.String("key", key),
 	)
 
-	go s.handleWorkerStream(key, stream)
+	go s.handleWorkerStream(key, s.workers[key], stream)
 }
 
-func (s *Scheduler) handleWorkerStream(key string, stream workerv1.WorkerService_ConnectClient) {
+func (s *Scheduler) handleWorkerStream(key string, worker *workerConn, stream workerv1.WorkerService_ConnectClient) {
 	for {
 		msg, err := stream.Recv()
 		if err != nil {
@@ -206,7 +275,7 @@ func (s *Scheduler) handleWorkerStream(key string, stream workerv1.WorkerService
 				slog.String("key", key),
 				slog.String("error", err.Error()),
 			)
-			s.removeWorker(key)
+			s.removeWorker(key, worker)
 			return
 		}
 
@@ -237,7 +306,20 @@ func (s *Scheduler) handleWorkerStream(key string, stream workerv1.WorkerService
 	}
 }
 
-func (s *Scheduler) removeWorker(key string) {
+func (s *Scheduler) removeWorker(key string, expected *workerConn) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if wc, exists := s.workers[key]; exists && wc == expected {
+		wc.conn.Close()
+		delete(s.workers, key)
+		slog.Info("worker disconnected",
+			slog.String("key", key),
+		)
+	}
+}
+
+func (s *Scheduler) removeWorkerByKey(key string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
