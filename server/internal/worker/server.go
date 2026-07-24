@@ -11,7 +11,8 @@ import (
 
 type Server struct {
 	workerv1.UnimplementedWorkerServiceServer
-	id string
+	id       string
+	executor Executor
 }
 
 type recvEvent struct {
@@ -20,7 +21,11 @@ type recvEvent struct {
 }
 
 func NewServer(id string) *Server {
-	return &Server{id: id}
+	return &Server{id: id, executor: ExecutorFunc(defaultExecute)}
+}
+
+func NewServerWithExecutor(id string, executor Executor) *Server {
+	return &Server{id: id, executor: executor}
 }
 
 func (s *Server) Connect(stream workerv1.WorkerService_ConnectServer) error {
@@ -100,7 +105,7 @@ func (s *Server) Connect(stream workerv1.WorkerService_ConnectServer) error {
 				state = workerv1.WorkerState_WORKER_STATE_BUSY
 				currentTask = body.Task.TaskId
 				go func(task *workerv1.Task) {
-					result := s.run(ctx, task)
+					result := s.executor.Execute(ctx, task)
 
 					select {
 					case resultCh <- result:
@@ -126,15 +131,5 @@ func (s *Server) Connect(stream workerv1.WorkerService_ConnectServer) error {
 		case <-stream.Context().Done():
 			return stream.Context().Err()
 		}
-	}
-}
-
-func (s *Server) run(ctx context.Context, task *workerv1.Task) *workerv1.TaskResult {
-	return &workerv1.TaskResult{
-		TaskId:  task.TaskId,
-		Success: true,
-		Output:  make([]byte, 0),
-		Error:   "",
-		Status:  workerv1.TaskResultStatus_TASK_RESULT_STATUS_COMPLETED,
 	}
 }

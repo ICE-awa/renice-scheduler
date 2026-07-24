@@ -139,12 +139,6 @@ func (s *Scheduler) runLeader(ctx context.Context, session *concurrency.Session)
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 
-	mockTask := &workerv1.Task{
-		TaskId:  "mock" + uuid.NewString(),
-		Type:    "mock",
-		Payload: make([]byte, 0),
-	}
-
 	for {
 		select {
 		case <-ctx.Done():
@@ -157,6 +151,12 @@ func (s *Scheduler) runLeader(ctx context.Context, session *concurrency.Session)
 			return ctx.Err()
 
 		case <-ticker.C:
+			mockTask := &workerv1.Task{
+				TaskId:  "mock" + uuid.NewString(),
+				Type:    "mock",
+				Payload: make([]byte, 0),
+			}
+
 			if err := s.Dispatch(leaderCtx, mockTask); err != nil {
 				slog.Warn("failed to dispatch mock task",
 					slog.String("err", err.Error()),
@@ -412,7 +412,7 @@ func (s *Scheduler) handleWorkerStream(key string, worker *workerConn, stream wo
 			s.mu.Lock()
 			wc, exists := s.workers[key]
 			if exists {
-				if body.Result.Status == workerv1.TaskResultStatus_TASK_RESULT_STATUS_COMPLETED &&
+				if body.Result.Status != workerv1.TaskResultStatus_TASK_RESULT_STATUS_REJECTED &&
 					wc.currentTask == body.Result.TaskId {
 					wc.state = workerv1.WorkerState_WORKER_STATE_IDLE
 					wc.currentTask = ""
