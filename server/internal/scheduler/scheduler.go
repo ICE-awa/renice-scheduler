@@ -32,10 +32,10 @@ type Scheduler struct {
 	client   *clientv3.Client
 	workers  map[string]*workerConn
 	mu       sync.Mutex
-	taskRepo *task.TaskRepository
+	taskRepo task.ExecutionRepository
 }
 
-func NewScheduler(endpoints []string, taskRepo *task.TaskRepository) (*Scheduler, error) {
+func NewScheduler(endpoints []string, taskRepo task.ExecutionRepository) (*Scheduler, error) {
 	client, err := clientv3.New(clientv3.Config{
 		Endpoints: endpoints,
 	})

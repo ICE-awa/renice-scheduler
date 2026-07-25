@@ -101,7 +101,7 @@ RETURNING
 		err = tx.QueryRow(ctx, `
 SELECT
 	id, task_id, idempotency_key,
-	status, scheduled_at, created_atgi
+	status, scheduled_at, created_at
 FROM executions
 WHERE idempotency_key = $1
 		`, input.IdempotencyKey).Scan(
