@@ -9,6 +9,7 @@ import (
 
 	workerv1 "github.com/ICE-awa/renice-scheduler/gen/worker/v1"
 	"github.com/ICE-awa/renice-scheduler/internal/consts"
+	"github.com/ICE-awa/renice-scheduler/internal/task"
 	"github.com/google/uuid"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -28,12 +29,13 @@ type workerConn struct {
 var errLeaderSessionLost = errors.New("leader session lost")
 
 type Scheduler struct {
-	client  *clientv3.Client
-	workers map[string]*workerConn
-	mu      sync.Mutex
+	client   *clientv3.Client
+	workers  map[string]*workerConn
+	mu       sync.Mutex
+	taskRepo *task.TaskRepository
 }
 
-func NewScheduler(endpoints []string) (*Scheduler, error) {
+func NewScheduler(endpoints []string, taskRepo *task.TaskRepository) (*Scheduler, error) {
 	client, err := clientv3.New(clientv3.Config{
 		Endpoints: endpoints,
 	})
@@ -42,8 +44,9 @@ func NewScheduler(endpoints []string) (*Scheduler, error) {
 	}
 
 	return &Scheduler{
-		client:  client,
-		workers: make(map[string]*workerConn),
+		client:   client,
+		workers:  make(map[string]*workerConn),
+		taskRepo: taskRepo,
 	}, nil
 }
 

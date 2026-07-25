@@ -1,0 +1,144 @@
+package task
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type TaskRepository struct {
+	pool *pgxpool.Pool
+}
+
+func NewTaskRepository(pool *pgxpool.Pool) *TaskRepository {
+	return &TaskRepository{pool}
+}
+
+func (r *TaskRepository) CreateManualExecution(
+	ctx context.Context,
+	input CreateManualExecutionInput,
+) (*ExecutionRecord, error) {
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	// 通过 Input 的 taskID 查询任务是否存在/是否已经 Archived/是否 disabled
+	var taskType string
+	var payload []byte
+	var timeoutSeconds int
+	var maxAttempts int
+	var retryBackoffSeconds int
+	var enabled bool
+	var archivedAt *time.Time
+
+	err = tx.QueryRow(ctx, `
+SELECT
+	task_type,
+	payload,
+	timeout_seconds,
+	max_attempts,
+	retry_backoff_seconds,
+	enabled,
+	archived_at
+FROM tasks
+WHERE id = $1
+FOR SHARE
+`, input.TaskID).Scan(
+		&taskType,
+		&payload,
+		&timeoutSeconds,
+		&maxAttempts,
+		&retryBackoffSeconds,
+		&enabled,
+		&archivedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrTaskNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to query: %w", err)
+	}
+	if !enabled || archivedAt != nil {
+		return nil, ErrTaskUnavailable
+	}
+
+	// 写入 execution 表
+	execution := &ExecutionRecord{}
+	var status string
+	created := true
+
+	err = tx.QueryRow(ctx, `
+INSERT INTO executions (
+    id, task_id, idempotency_key, 
+    trigger_type, status, scheduled_at,
+    task_type, task_payload, timeout_seconds, max_attempts, retry_backoff_seconds
+) VALUES (
+    $1, $2, $3,
+    'manual', 'pending', $4,
+    $5, $6, $7, $8, $9
+) ON CONFLICT (idempotency_key) DO NOTHING
+RETURNING
+	id, task_id, idempotency_key,
+	status, scheduled_at, created_at
+	`,
+		uuid.NewString(), input.TaskID, input.IdempotencyKey, input.ScheduledAt,
+		taskType, payload, timeoutSeconds, maxAttempts, retryBackoffSeconds).Scan(
+		&execution.ID, &execution.TaskID, &execution.IdempotencyKey,
+		&status, &execution.ScheduledAt, &execution.CreatedAt,
+	)
+
+	// 相同幂等键的 execution 已经成功创建过，则读取数据库中已有的结果
+	if errors.Is(err, pgx.ErrNoRows) {
+		created = false
+
+		err = tx.QueryRow(ctx, `
+SELECT
+	id, task_id, idempotency_key,
+	status, scheduled_at, created_atgi
+FROM executions
+WHERE idempotency_key = $1
+		`, input.IdempotencyKey).Scan(
+			&execution.ID, &execution.TaskID, &execution.IdempotencyKey,
+			&status, &execution.ScheduledAt, &execution.CreatedAt,
+		)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to query: %w", err)
+	}
+
+	execution.Status = Status(status)
+
+	// 如果已经被其他 Task 占用，则不能把别人的 execution 错误的返回
+	if execution.TaskID != input.TaskID {
+		return nil, ErrIdempotencyConflict
+	}
+
+	// 如果是新创建的 execution，则记录 execution events
+	if created {
+		_, err = tx.Exec(ctx, `
+INSERT INTO execution_events(
+	execution_id, entity_type, event_type, from_status, to_status,
+	actor_type, actor_id, message
+) VALUES (
+    $1, 'execution', 'execution_created', NULL, 'pending',
+	'api', NULLIF($2, ''), 'manual execution created'
+)
+		`, execution.ID, input.ActorID)
+		if err != nil {
+			return nil, fmt.Errorf("failed to insert execution event: %w", err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("failed to commit transaction: %w", err)
+	}
+
+	return execution, nil
+}

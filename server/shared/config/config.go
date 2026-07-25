@@ -2,13 +2,15 @@ package config
 
 import (
 	"fmt"
+
 	"github.com/spf13/viper"
 )
 
 type Config struct {
-	Server ServerConfig `mapstructure:"server"`
-	Etcd   EtcdConfig   `mapstructure:"etcd"`
-	Pod    PodConfig    `mapstructure:"pod"`
+	Server   ServerConfig   `mapstructure:"server"`
+	Etcd     EtcdConfig     `mapstructure:"etcd"`
+	Pod      PodConfig      `mapstructure:"pod"`
+	Database DatabaseConfig `mapstructure:"database"`
 }
 
 type ServerConfig struct {
@@ -24,6 +26,10 @@ type PodConfig struct {
 	IP   string `mapstructure:"ip"`
 }
 
+type DatabaseConfig struct {
+	URL string `mapstructure:"url"`
+}
+
 func Load() (*Config, error) {
 	v := viper.New()
 	v.AutomaticEnv()
@@ -32,6 +38,7 @@ func Load() (*Config, error) {
 	_ = v.BindEnv("etcd.endpoints", "ETCD_ENDPOINTS")
 	_ = v.BindEnv("pod.name", "POD_NAME")
 	_ = v.BindEnv("pod.ip", "POD_IP")
+	_ = v.BindEnv("database.url", "DATABASE_URL")
 
 	var cfg Config
 	if err := v.Unmarshal(&cfg); err != nil {
