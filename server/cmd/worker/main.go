@@ -2,17 +2,19 @@ package main
 
 import (
 	"context"
-	workerv1 "github.com/ICE-awa/renice-scheduler/gen/worker/v1"
-	"github.com/ICE-awa/renice-scheduler/internal/worker"
-	"github.com/ICE-awa/renice-scheduler/shared/config"
-	"github.com/ICE-awa/renice-scheduler/shared/logger"
-	"google.golang.org/grpc"
+	"errors"
 	"log/slog"
 	"net"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
+
+	workerv1 "github.com/ICE-awa/renice-scheduler/gen/worker/v1"
+	"github.com/ICE-awa/renice-scheduler/internal/worker"
+	"github.com/ICE-awa/renice-scheduler/shared/config"
+	"github.com/ICE-awa/renice-scheduler/shared/logger"
+	"google.golang.org/grpc"
 )
 
 func main() {
@@ -58,24 +60,13 @@ func main() {
 		}
 	}()
 
-	lost, err := registry.Register(ctx, cfg.Pod.Name, cfg.Pod.IP+":9000")
-	if err != nil {
-		slog.Error("failed to registry etcd lease",
-			slog.String("error", err.Error()),
-		)
-		os.Exit(1)
-	}
-
+	registryErr := make(chan error, 1)
 	go func() {
-		for {
-			select {
-			case <-lost:
-				lost, err = registry.Register(ctx, cfg.Pod.Name, cfg.Pod.IP+":9000")
-				if err != nil {
-					return
-				}
-			}
-		}
+		registryErr <- registry.Run(
+			ctx,
+			cfg.Pod.Name,
+			cfg.Pod.IP+":9000",
+		)
 	}()
 
 	select {
@@ -84,6 +75,13 @@ func main() {
 			slog.String("error", err.Error()),
 		)
 		os.Exit(1)
+
+	case err := <-registryErr:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			slog.Error("worker registry stopped",
+				slog.String("error", err.Error()),
+			)
+		}
 
 	case <-ctx.Done():
 		slog.Info("shutdown signal received")
