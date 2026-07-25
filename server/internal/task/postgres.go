@@ -142,3 +142,72 @@ INSERT INTO execution_events(
 
 	return execution, nil
 }
+
+func (r *TaskRepository) ScheduleNextExecution(
+	ctx context.Context,
+	input ScheduleNextExecutionInput,
+) (*ScheduledExecution, error) {
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	execution := &ScheduledExecution{}
+	var status string
+
+	// 查询现有的已到达 scheduled_at 但还未 scheduled 的任务
+	err = tx.QueryRow(ctx, `
+WITH candidate AS (
+	SELECT id
+	FROM executions
+    WHERE status = 'pending'
+      AND scheduled_at <= $1
+	ORDER BY scheduled_at, id
+	FOR UPDATE SKIP LOCKED
+	LIMIT 1
+)
+UPDATE executions AS e
+SET
+	status = 'scheduled',
+	updated_at = now()
+FROM candidate
+WHERE e.id = candidate.id
+RETURNING
+	e.id, e.task_id, e.status, e.scheduled_at,
+	e.task_type, e.task_payload, e.timeout_seconds,
+	e.max_attempts, e.retry_backoff_seconds
+	`, input.Now).Scan(
+		&execution.ID, &execution.TaskID, &status, &execution.ScheduledAt,
+		&execution.TaskType, &execution.TaskPayload, &execution.TimeoutSeconds,
+		&execution.MaxAttempts, &execution.RetryBackoffSeconds,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNoPendingExecution
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to schedule execution: %w", err)
+	}
+
+	execution.Status = Status(status)
+
+	// 加入审计日志中
+	_, err = tx.Exec(ctx, `
+INSERT INTO execution_events (
+    execution_id, entity_type, event_type, from_status, to_status,
+	actor_type, actor_id, message
+) VALUES (
+    $1, 'execution', 'execution_scheduled', 'pending', 'scheduled',
+    'scheduler', NULLIF($2, ''), 'execution scheduled for dispatch'
+)
+	`, execution.ID, input.ActorID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to insert execution event: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("failed to commit transaction: %w", err)
+	}
+
+	return execution, nil
+}

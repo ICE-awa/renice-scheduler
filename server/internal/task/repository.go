@@ -10,6 +10,7 @@ var (
 	ErrTaskNotFound        = errors.New("task not found")
 	ErrTaskUnavailable     = errors.New("task is disabled or archived")
 	ErrIdempotencyConflict = errors.New("idempotency key belongs to another request")
+	ErrNoPendingExecution  = errors.New("no pending execution")
 )
 
 type CreateManualExecutionInput struct {
@@ -33,4 +34,26 @@ type ExecutionRepository interface {
 		ctx context.Context,
 		input CreateManualExecutionInput,
 	) (*ExecutionRecord, error)
+
+	ScheduleNextExecution(
+		ctx context.Context,
+		input ScheduleNextExecutionInput,
+	) (*ScheduledExecution, error)
+}
+
+type ScheduleNextExecutionInput struct {
+	Now     time.Time
+	ActorID string
+}
+
+type ScheduledExecution struct {
+	ID                  string
+	TaskID              string
+	Status              Status
+	ScheduledAt         time.Time
+	TaskType            string
+	TaskPayload         []byte
+	TimeoutSeconds      int
+	MaxAttempts         int
+	RetryBackoffSeconds int
 }

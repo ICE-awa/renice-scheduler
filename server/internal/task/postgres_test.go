@@ -170,6 +170,182 @@ func TestTaskRepository_CreateManualExecution(t *testing.T) {
 	}
 }
 
+func TestTaskRepository_ScheduleNextExecution(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	t.Cleanup(cancel)
+
+	pool := startTestPostgres(t, ctx)
+	repo := NewTaskRepository(pool)
+
+	reset := func(t *testing.T) {
+		t.Helper()
+
+		_, err := pool.Exec(ctx, `
+TRUNCATE TABLE
+	execution_events,
+	execution_attempts,
+	executions,
+	task_schedules,
+	tasks
+RESTART IDENTITY
+`)
+		if err != nil {
+			t.Fatalf("reset test database: %v", err)
+		}
+	}
+
+	t.Run("schedules earliest due execution", func(t *testing.T) {
+		reset(t)
+
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		taskID := insertTestTask(t, ctx, pool, true, false)
+
+		laterInput := newManualExecutionInput(taskID, uuid.NewString())
+		laterInput.ScheduledAt = now.Add(-time.Minute)
+		later, err := repo.CreateManualExecution(ctx, laterInput)
+		if err != nil {
+			t.Fatalf("create later execution: %v", err)
+		}
+
+		earlierInput := newManualExecutionInput(taskID, uuid.NewString())
+		earlierInput.ScheduledAt = now.Add(-2 * time.Minute)
+		earlier, err := repo.CreateManualExecution(ctx, earlierInput)
+		if err != nil {
+			t.Fatalf("create earlier execution: %v", err)
+		}
+
+		got, err := repo.ScheduleNextExecution(
+			ctx,
+			ScheduleNextExecutionInput{
+				Now:     now,
+				ActorID: "scheduler-test",
+			},
+		)
+		if err != nil {
+			t.Fatalf("ScheduleNextExecution() error = %v", err)
+		}
+
+		if got.ID != earlier.ID {
+			t.Fatalf("scheduled ID = %q, want earliest %q", got.ID, earlier.ID)
+		}
+		if got.ID == later.ID {
+			t.Fatal("later execution was scheduled before earlier execution")
+		}
+		if got.Status != StatusScheduled {
+			t.Fatalf("status = %q, want %q", got.Status, StatusScheduled)
+		}
+
+		if count := queryCount(t, ctx, pool, `
+SELECT count(*)
+FROM execution_events
+WHERE execution_id = $1
+  AND event_type = 'execution_scheduled'
+`, got.ID); count != 1 {
+			t.Fatalf("scheduled event count = %d, want 1", count)
+		}
+	})
+
+	t.Run("future execution is not scheduled", func(t *testing.T) {
+		reset(t)
+
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		taskID := insertTestTask(t, ctx, pool, true, false)
+
+		input := newManualExecutionInput(taskID, uuid.NewString())
+		input.ScheduledAt = now.Add(time.Hour)
+
+		record, err := repo.CreateManualExecution(ctx, input)
+		if err != nil {
+			t.Fatalf("CreateManualExecution() error = %v", err)
+		}
+
+		_, err = repo.ScheduleNextExecution(
+			ctx,
+			ScheduleNextExecutionInput{Now: now},
+		)
+		if !errors.Is(err, ErrNoPendingExecution) {
+			t.Fatalf("error = %v, want ErrNoPendingExecution", err)
+		}
+
+		var status string
+		err = pool.QueryRow(
+			ctx,
+			`SELECT status FROM executions WHERE id = $1`,
+			record.ID,
+		).Scan(&status)
+		if err != nil {
+			t.Fatalf("query execution status: %v", err)
+		}
+		if status != string(StatusPending) {
+			t.Fatalf("status = %q, want pending", status)
+		}
+	})
+
+	t.Run("concurrent schedulers claim different executions", func(t *testing.T) {
+		reset(t)
+
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		taskID := insertTestTask(t, ctx, pool, true, false)
+
+		for range 2 {
+			input := newManualExecutionInput(taskID, uuid.NewString())
+			input.ScheduledAt = now.Add(-time.Minute)
+
+			if _, err := repo.CreateManualExecution(ctx, input); err != nil {
+				t.Fatalf("CreateManualExecution() error = %v", err)
+			}
+		}
+
+		type result struct {
+			execution *ScheduledExecution
+			err       error
+		}
+
+		start := make(chan struct{})
+		results := make(chan result, 2)
+
+		for range 2 {
+			go func() {
+				<-start
+				execution, err := repo.ScheduleNextExecution(
+					ctx,
+					ScheduleNextExecutionInput{
+						Now:     now,
+						ActorID: "concurrent-scheduler",
+					},
+				)
+				results <- result{execution: execution, err: err}
+			}()
+		}
+
+		close(start)
+
+		first := <-results
+		second := <-results
+
+		if first.err != nil {
+			t.Fatalf("first scheduler error = %v", first.err)
+		}
+		if second.err != nil {
+			t.Fatalf("second scheduler error = %v", second.err)
+		}
+		if first.execution.ID == second.execution.ID {
+			t.Fatalf(
+				"both schedulers claimed execution %q",
+				first.execution.ID,
+			)
+		}
+
+		if count := queryCount(t, ctx, pool, `
+SELECT count(*)
+FROM executions
+WHERE status = 'scheduled'
+`); count != 2 {
+			t.Fatalf("scheduled execution count = %d, want 2", count)
+		}
+	})
+}
+
 func startTestPostgres(t *testing.T, ctx context.Context) *pgxpool.Pool {
 	t.Helper()
 
