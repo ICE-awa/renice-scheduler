@@ -56,4 +56,25 @@ type ScheduledExecution struct {
 	TimeoutSeconds      int
 	MaxAttempts         int
 	RetryBackoffSeconds int
+	Attempt             ScheduledAttempt
+}
+
+type AttemptStatus string
+
+const (
+	AttemptStatusScheduled AttemptStatus = "scheduled"
+	AttemptStatusRunning   AttemptStatus = "running"
+	AttemptStatusSuccess   AttemptStatus = "success"
+	AttemptStatusFailed    AttemptStatus = "failed"
+	AttemptStatusTimeout   AttemptStatus = "timeout"
+	AttemptStatusCancelled AttemptStatus = "cancelled"
+	AttemptStatusRejected  AttemptStatus = "rejected"
+)
+
+type ScheduledAttempt struct {
+	ID           string
+	Number       int
+	Status       AttemptStatus
+	FencingToken int64
+	CreatedAt    time.Time
 }

@@ -190,17 +190,44 @@ RETURNING
 	}
 
 	execution.Status = Status(status)
+	attemptID := uuid.NewString()
+	var attemptStatus string
+
+	err = tx.QueryRow(ctx, `
+INSERT INTO execution_attempts (
+	id, execution_id, attempt_no, status
+)
+SELECT $1, $2, (COALESCE(MAX(attempt_no), 0) + 1)::smallint, 'scheduled'
+FROM execution_attempts
+WHERE execution_id = $2
+RETURNING id, attempt_no, status, fencing_token, created_at
+	`, attemptID, execution.ID).Scan(
+		&execution.Attempt.ID,
+		&execution.Attempt.Number,
+		&attemptStatus,
+		&execution.Attempt.FencingToken,
+		&execution.Attempt.CreatedAt,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to schedule execution attempt: %w", err)
+	}
+	execution.Attempt.Status = AttemptStatus(attemptStatus)
 
 	// 加入审计日志中
 	_, err = tx.Exec(ctx, `
-INSERT INTO execution_events (
-    execution_id, entity_type, event_type, from_status, to_status,
+INSERT INTO execution_events(
+	execution_id, attempt_id, entity_type, event_type, from_status, to_status,
 	actor_type, actor_id, message
-) VALUES (
-    $1, 'execution', 'execution_scheduled', 'pending', 'scheduled',
-    'scheduler', NULLIF($2, ''), 'execution scheduled for dispatch'
+) VALUES
+(
+	$1, NULL, 'execution', 'execution_scheduled', 'pending', 'scheduled',
+	'scheduler', NULLIF($3, ''), 'execution scheduled for dispatch'
+),
+(
+	$1, $2, 'attempt', 'attempt_created', NULL, 'scheduled',
+	'scheduler', NULLIF($3, ''), 'execution attempt created'
 )
-	`, execution.ID, input.ActorID)
+	`, execution.ID, execution.Attempt.ID, input.ActorID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to insert execution event: %w", err)
 	}

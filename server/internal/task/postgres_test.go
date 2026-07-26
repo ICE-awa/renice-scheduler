@@ -234,6 +234,30 @@ RESTART IDENTITY
 		if got.Status != StatusScheduled {
 			t.Fatalf("status = %q, want %q", got.Status, StatusScheduled)
 		}
+		if got.Attempt.ID == "" {
+			t.Fatal("attempt ID is empty")
+		}
+		if got.Attempt.Number != 1 {
+			t.Fatalf("attempt number = %d, want 1", got.Attempt.Number)
+		}
+		if got.Attempt.Status != AttemptStatusScheduled {
+			t.Fatalf(
+				"attempt status = %q, want %q",
+				got.Attempt.Status,
+				AttemptStatusScheduled,
+			)
+		}
+		if got.Attempt.FencingToken <= 0 {
+			t.Fatalf(
+				"attempt fencing token = %d, want positive",
+				got.Attempt.FencingToken,
+			)
+		}
+		if got.Attempt.CreatedAt.IsZero() {
+			t.Fatal("attempt CreatedAt is zero")
+		}
+
+		assertScheduledAttempt(t, ctx, pool, got)
 
 		if count := queryCount(t, ctx, pool, `
 SELECT count(*)
@@ -242,6 +266,19 @@ WHERE execution_id = $1
   AND event_type = 'execution_scheduled'
 `, got.ID); count != 1 {
 			t.Fatalf("scheduled event count = %d, want 1", count)
+		}
+
+		if count := queryCount(t, ctx, pool, `
+SELECT count(*)
+FROM execution_events
+WHERE execution_id = $1
+  AND attempt_id = $2
+  AND entity_type = 'attempt'
+  AND event_type = 'attempt_created'
+  AND from_status IS NULL
+  AND to_status = 'scheduled'
+`, got.ID, got.Attempt.ID); count != 1 {
+			t.Fatalf("attempt created event count = %d, want 1", count)
 		}
 	})
 
@@ -278,6 +315,14 @@ WHERE execution_id = $1
 		}
 		if status != string(StatusPending) {
 			t.Fatalf("status = %q, want pending", status)
+		}
+
+		if count := queryCount(t, ctx, pool, `
+SELECT count(*)
+FROM execution_attempts
+WHERE execution_id = $1
+`, record.ID); count != 0 {
+			t.Fatalf("execution attempt count = %d, want 0", count)
 		}
 	})
 
@@ -335,6 +380,27 @@ WHERE execution_id = $1
 				first.execution.ID,
 			)
 		}
+		if first.execution.Attempt.ID == second.execution.Attempt.ID {
+			t.Fatalf(
+				"both schedulers created attempt %q",
+				first.execution.Attempt.ID,
+			)
+		}
+		if first.execution.Attempt.FencingToken <= 0 ||
+			second.execution.Attempt.FencingToken <= 0 {
+			t.Fatalf(
+				"fencing tokens = (%d, %d), want both positive",
+				first.execution.Attempt.FencingToken,
+				second.execution.Attempt.FencingToken,
+			)
+		}
+		if first.execution.Attempt.FencingToken ==
+			second.execution.Attempt.FencingToken {
+			t.Fatalf(
+				"both schedulers received fencing token %d",
+				first.execution.Attempt.FencingToken,
+			)
+		}
 
 		if count := queryCount(t, ctx, pool, `
 SELECT count(*)
@@ -343,7 +409,163 @@ WHERE status = 'scheduled'
 `); count != 2 {
 			t.Fatalf("scheduled execution count = %d, want 2", count)
 		}
+
+		if count := queryCount(t, ctx, pool, `
+SELECT count(*)
+FROM execution_attempts
+WHERE status = 'scheduled'
+`); count != 2 {
+			t.Fatalf("scheduled attempt count = %d, want 2", count)
+		}
+
+		if count := queryCount(t, ctx, pool, `
+SELECT count(*)
+FROM execution_events
+WHERE entity_type = 'attempt'
+  AND event_type = 'attempt_created'
+`); count != 2 {
+			t.Fatalf("attempt created event count = %d, want 2", count)
+		}
 	})
+
+	t.Run("rolls back when an active attempt already exists", func(t *testing.T) {
+		reset(t)
+
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		taskID := insertTestTask(t, ctx, pool, true, false)
+
+		input := newManualExecutionInput(taskID, uuid.NewString())
+		input.ScheduledAt = now.Add(-time.Minute)
+
+		execution, err := repo.CreateManualExecution(ctx, input)
+		if err != nil {
+			t.Fatalf("CreateManualExecution() error = %v", err)
+		}
+
+		// 人为制造“Pending execution 已有 active attempt”的不一致数据，
+		// 让 ScheduleNextExecution 在创建新 attempt 时触发部分唯一索引冲突。
+		_, err = pool.Exec(ctx, `
+INSERT INTO execution_attempts (
+	id, execution_id, attempt_no, status
+) VALUES (
+	$1, $2, 1, 'scheduled'
+)
+`, uuid.NewString(), execution.ID)
+		if err != nil {
+			t.Fatalf("seed active execution attempt: %v", err)
+		}
+
+		_, err = repo.ScheduleNextExecution(
+			ctx,
+			ScheduleNextExecutionInput{
+				Now:     now,
+				ActorID: "rollback-test",
+			},
+		)
+		if err == nil {
+			t.Fatal("ScheduleNextExecution() error = nil, want unique conflict")
+		}
+
+		var status string
+		err = pool.QueryRow(ctx, `
+SELECT status
+FROM executions
+WHERE id = $1
+`, execution.ID).Scan(&status)
+		if err != nil {
+			t.Fatalf("query execution status after rollback: %v", err)
+		}
+		if status != string(StatusPending) {
+			t.Fatalf(
+				"execution status = %q, want pending after rollback",
+				status,
+			)
+		}
+
+		if count := queryCount(t, ctx, pool, `
+SELECT count(*)
+FROM execution_attempts
+WHERE execution_id = $1
+`, execution.ID); count != 1 {
+			t.Fatalf("execution attempt count = %d, want original 1", count)
+		}
+
+		if count := queryCount(t, ctx, pool, `
+SELECT count(*)
+FROM execution_events
+WHERE execution_id = $1
+  AND event_type IN ('execution_scheduled', 'attempt_created')
+`, execution.ID); count != 0 {
+			t.Fatalf("scheduling event count = %d, want 0 after rollback", count)
+		}
+	})
+}
+
+func assertScheduledAttempt(
+	t *testing.T,
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	execution *ScheduledExecution,
+) {
+	t.Helper()
+
+	var executionID string
+	var attemptNumber int
+	var status string
+	var fencingToken int64
+	var deadlineAt *time.Time
+
+	err := pool.QueryRow(ctx, `
+SELECT
+	execution_id,
+	attempt_no,
+	status,
+	fencing_token,
+	deadline_at
+FROM execution_attempts
+WHERE id = $1
+`, execution.Attempt.ID).Scan(
+		&executionID,
+		&attemptNumber,
+		&status,
+		&fencingToken,
+		&deadlineAt,
+	)
+	if err != nil {
+		t.Fatalf("query scheduled attempt: %v", err)
+	}
+
+	if executionID != execution.ID {
+		t.Fatalf(
+			"attempt execution_id = %q, want %q",
+			executionID,
+			execution.ID,
+		)
+	}
+	if attemptNumber != execution.Attempt.Number {
+		t.Fatalf(
+			"database attempt number = %d, want %d",
+			attemptNumber,
+			execution.Attempt.Number,
+		)
+	}
+	if status != string(execution.Attempt.Status) {
+		t.Fatalf(
+			"database attempt status = %q, want %q",
+			status,
+			execution.Attempt.Status,
+		)
+	}
+	if fencingToken != execution.Attempt.FencingToken {
+		t.Fatalf(
+			"database fencing token = %d, want %d",
+			fencingToken,
+			execution.Attempt.FencingToken,
+		)
+	}
+	if deadlineAt != nil {
+		t.Fatalf("deadline_at = %v, want NULL before Worker ACK", deadlineAt)
+	}
 }
 
 func startTestPostgres(t *testing.T, ctx context.Context) *pgxpool.Pool {
