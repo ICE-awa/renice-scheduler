@@ -2,7 +2,7 @@
 // versions:
 // - protoc-gen-go-grpc v1.6.1
 // - protoc             v3.20.3
-// source: worker/v1/worker.proto
+// source: proto/worker/v1/worker.proto
 
 package workerv1
 
@@ -111,5 +111,5 @@ var WorkerService_ServiceDesc = grpc.ServiceDesc{
 			ClientStreams: true,
 		},
 	},
-	Metadata: "worker/v1/worker.proto",
+	Metadata: "proto/worker/v1/worker.proto",
 }

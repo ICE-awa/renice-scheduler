@@ -9,6 +9,19 @@ import (
 	workerv1 "github.com/ICE-awa/renice-scheduler/gen/worker/v1"
 )
 
+const (
+	rejectAssignmentRequired  = "assignment_required"
+	rejectTaskIDRequired      = "task_id_required"
+	rejectExecutionIDRequired = "execution_id_required"
+	rejectAttemptIDRequired   = "attempt_id_required"
+	rejectFencingTokenInvalid = "fencing_token_required"
+	rejectTaskTypeRequired    = "task_type_required"
+	rejectDeadlineRequired    = "deadline_required"
+	rejectDeadlineInvalid     = "deadline_invalid"
+	rejectDeadlineExpired     = "deadline_expired"
+	rejectWorkerBusy          = "worker_busy"
+)
+
 type Server struct {
 	workerv1.UnimplementedWorkerServiceServer
 	id       string
@@ -20,41 +33,35 @@ type recvEvent struct {
 	err error
 }
 
+type executionEvent struct {
+	assignment *workerv1.TaskAssignment
+	result     *workerv1.TaskResult
+}
+
 func NewServer(id string) *Server {
-	return &Server{id: id, executor: ExecutorFunc(defaultExecute)}
+	return &Server{
+		id:       id,
+		executor: ExecutorFunc(defaultExecute),
+	}
 }
 
 func NewServerWithExecutor(id string, executor Executor) *Server {
-	return &Server{id: id, executor: executor}
+	return &Server{
+		id:       id,
+		executor: executor,
+	}
 }
 
 func (s *Server) Connect(stream workerv1.WorkerService_ConnectServer) error {
 	ctx, cancel := context.WithCancel(stream.Context())
 	defer cancel()
 
-	state := workerv1.WorkerState_WORKER_STATE_IDLE
-	currentTask := ""
+	var current *workerv1.TaskAssignment
 
 	recvCh := make(chan recvEvent)
-	resultCh := make(chan *workerv1.TaskResult)
+	resultCh := make(chan executionEvent)
 
-	go func() {
-		defer close(recvCh)
-		for {
-			msg, err := stream.Recv()
-			select {
-			case recvCh <- recvEvent{msg, err}:
-
-			case <-ctx.Done():
-				return
-
-			}
-
-			if err != nil {
-				return
-			}
-		}
-	}()
+	go receiveSchedulerMessages(ctx, stream, recvCh)
 
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
@@ -62,15 +69,7 @@ func (s *Server) Connect(stream workerv1.WorkerService_ConnectServer) error {
 	for {
 		select {
 		case <-ticker.C:
-			if err := stream.Send(&workerv1.WorkerMessage{
-				WorkerId: s.id,
-				Body: &workerv1.WorkerMessage_Heartbeat{
-					Heartbeat: &workerv1.HeartBeat{
-						CurrentTask: currentTask,
-						State:       state,
-					},
-				},
-			}); err != nil {
+			if err := stream.Send(s.newHeartbeat(current)); err != nil {
 				return err
 			}
 
@@ -78,58 +77,241 @@ func (s *Server) Connect(stream workerv1.WorkerService_ConnectServer) error {
 			if !ok {
 				return nil
 			}
+
 			if event.err != nil {
 				if errors.Is(event.err, io.EOF) {
 					return nil
 				}
 				return event.err
 			}
+
 			switch body := event.msg.Body.(type) {
-			case *workerv1.SchedulerMessage_Task:
-				if state == workerv1.WorkerState_WORKER_STATE_BUSY {
-					if err := stream.Send(&workerv1.WorkerMessage{
-						WorkerId: s.id,
-						Body: &workerv1.WorkerMessage_Result{
-							Result: &workerv1.TaskResult{
-								TaskId:  body.Task.TaskId,
-								Success: false,
-								Error:   "worker_busy",
-								Status:  workerv1.TaskResultStatus_TASK_RESULT_STATUS_REJECTED,
-							},
-						},
-					}); err != nil {
+			case *workerv1.SchedulerMessage_Assignment:
+				assignment := body.Assignment
+				if reason := validateAssignment(assignment, time.Now()); reason != "" {
+					if err := s.sendAssignmentAck(
+						stream,
+						assignment,
+						workerv1.AssignmentAckStatus_ASSIGNMENT_ACK_STATUS_REJECTED,
+						reason,
+					); err != nil {
 						return err
 					}
 					continue
 				}
-				state = workerv1.WorkerState_WORKER_STATE_BUSY
-				currentTask = body.Task.TaskId
-				go func(task *workerv1.Task) {
-					result := s.executor.Execute(ctx, task)
+
+				if current != nil {
+					if err := s.sendAssignmentAck(
+						stream,
+						assignment,
+						workerv1.AssignmentAckStatus_ASSIGNMENT_ACK_STATUS_REJECTED,
+						rejectWorkerBusy,
+					); err != nil {
+						return err
+					}
+					continue
+				}
+
+				if err := s.sendAssignmentAck(
+					stream,
+					assignment,
+					workerv1.AssignmentAckStatus_ASSIGNMENT_ACK_STATUS_ACCEPTED,
+					"",
+				); err != nil {
+					return err
+				}
+
+				current = assignment
+
+				go func(assignment *workerv1.TaskAssignment) {
+					result := s.executeAssignment(ctx, assignment)
 
 					select {
-					case resultCh <- result:
+					case resultCh <- executionEvent{
+						assignment: assignment,
+						result:     result,
+					}:
+
 					case <-ctx.Done():
 					}
-				}(body.Task)
-			case *workerv1.SchedulerMessage_Cancel:
-				_ = body.Cancel
+				}(assignment)
 			}
 
-		case result := <-resultCh:
-			state = workerv1.WorkerState_WORKER_STATE_IDLE
-			currentTask = ""
-			if err := stream.Send(&workerv1.WorkerMessage{
-				WorkerId: s.id,
-				Body: &workerv1.WorkerMessage_Result{
-					Result: result,
-				},
-			}); err != nil {
-				return err
-			}
+			case event := <-resultCh:
+				if !sameAssignment(current, event.assignment) {
+					continue
+				}
 
-		case <-stream.Context().Done():
-			return stream.Context().Err()
+				current = nil
+
+				if err := stream.Send(&workerv1.WorkerMessage{
+					WorkerId: s.id,
+					Body: &workerv1.WorkerMessage_Result{
+						Result: event.result,
+					},
+				}); err != nil {
+					return err
+				}
+
+			case <-ctx.Done():
+				return ctx.Err()
 		}
 	}
+}
+
+func receiveSchedulerMessages(
+	ctx context.Context,
+	stream workerv1.WorkerService_ConnectServer,
+	recvCh chan<- recvEvent,
+) {
+	defer close(recvCh)
+
+	for {
+		msg, err := stream.Recv()
+
+		select {
+		case recvCh <- recvEvent{
+			msg: msg,
+			err: err,
+		}:
+
+		case <-ctx.Done():
+			return
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (s *Server) sendAssignmentAck(
+	stream workerv1.WorkerService_ConnectServer,
+	assignment *workerv1.TaskAssignment,
+	status workerv1.AssignmentAckStatus,
+	reason string,
+) error {
+	ack := &workerv1.AssignmentAck{
+		Status: status,
+		Reason: reason,
+	}
+
+	if assignment != nil {
+		ack.ExecutionId = assignment.ExecutionId
+		ack.AttemptId = assignment.AttemptId
+		ack.FencingToken = assignment.FencingToken
+	}
+
+	return stream.Send(&workerv1.WorkerMessage{
+		WorkerId: s.id,
+		Body: &workerv1.WorkerMessage_Ack{
+			Ack: ack,
+		},
+	})
+}
+
+func (s *Server) newHeartbeat(current *workerv1.TaskAssignment) *workerv1.WorkerMessage {
+	heartbeat := &workerv1.HeartBeat{
+		State: workerv1.WorkerState_WORKER_STATE_IDLE,
+	}
+
+	if current != nil {
+		heartbeat.State = workerv1.WorkerState_WORKER_STATE_BUSY
+		heartbeat.CurrentExecutionId = current.ExecutionId
+		heartbeat.CurrentAttemptId = current.AttemptId
+		heartbeat.CurrentFencingToken = current.FencingToken
+	}
+
+	return &workerv1.WorkerMessage{
+		WorkerId: s.id,
+		Body: &workerv1.WorkerMessage_Heartbeat{
+			Heartbeat: heartbeat,
+		},
+	}
+}
+
+func (s *Server) executeAssignment(
+	ctx context.Context,
+	assignment *workerv1.TaskAssignment,
+) *workerv1.TaskResult {
+	executionCtx, cancel := context.WithDeadline(
+		ctx,
+		assignment.DeadlineAt.AsTime(),
+	)
+	defer cancel()
+
+	result := s.executor.Execute(executionCtx, assignment)
+
+	if result == nil {
+		result = &workerv1.TaskResult{
+			Status: workerv1.TaskResultStatus_TASK_RESULT_STATUS_FAILED,
+			Error:  "executor returned nil result",
+		}
+	}
+
+	result.ExecutionId = assignment.ExecutionId
+	result.AttemptId = assignment.AttemptId
+	result.FencingToken = assignment.FencingToken
+
+	if errors.Is(executionCtx.Err(), context.DeadlineExceeded) {
+		result.Status = workerv1.TaskResultStatus_TASK_RESULT_STATUS_TIMEOUT
+		result.Error = context.DeadlineExceeded.Error()
+		return result
+	}
+
+	if result.Status == workerv1.TaskResultStatus_TASK_RESULT_STATUS_UNSPECIFIED {
+		result.Status = workerv1.TaskResultStatus_TASK_RESULT_STATUS_FAILED
+		if result.Error == "" {
+			result.Error = "executor returned unspecified status"
+		}
+	}
+
+	return result
+}
+
+func validateAssignment(
+	assignment *workerv1.TaskAssignment,
+	now time.Time,
+) string {
+	if assignment == nil {
+		return rejectAssignmentRequired
+	}
+	if assignment.TaskId == "" {
+		return rejectTaskIDRequired
+	}
+	if assignment.ExecutionId == "" {
+		return rejectExecutionIDRequired
+	}
+	if assignment.AttemptId == "" {
+		return rejectAttemptIDRequired
+	}
+	if assignment.FencingToken <= 0 {
+		return rejectFencingTokenInvalid
+	}
+	if assignment.TaskType == "" {
+		return rejectTaskTypeRequired
+	}
+	if assignment.DeadlineAt == nil {
+		return rejectDeadlineRequired
+	}
+	if err := assignment.DeadlineAt.CheckValid(); err != nil {
+		return rejectDeadlineInvalid
+	}
+	if !assignment.DeadlineAt.AsTime().After(now) {
+		return rejectDeadlineExpired
+	}
+
+	return ""
+}
+
+func sameAssignment(
+	left *workerv1.TaskAssignment,
+	right *workerv1.TaskAssignment,
+) bool {
+	if left == nil || right == nil {
+		return false
+	}
+
+	return left.ExecutionId == right.ExecutionId &&
+		left.AttemptId == right.AttemptId &&
+		left.FencingToken == right.FencingToken
 }

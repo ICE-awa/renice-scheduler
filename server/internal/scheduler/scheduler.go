@@ -3,12 +3,12 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 	"time"
 
 	workerv1 "github.com/ICE-awa/renice-scheduler/gen/worker/v1"
-	"github.com/ICE-awa/renice-scheduler/internal/consts"
 	"github.com/ICE-awa/renice-scheduler/internal/task"
 	"github.com/google/uuid"
 	"go.etcd.io/etcd/api/v3/mvccpb"
@@ -16,23 +16,52 @@ import (
 	"go.etcd.io/etcd/client/v3/concurrency"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 type workerConn struct {
-	addr        string
-	conn        *grpc.ClientConn
-	state       workerv1.WorkerState
-	currentTask string
-	stream      workerv1.WorkerService_ConnectClient
+	addr  string
+	conn  *grpc.ClientConn
+	state workerv1.WorkerState
+
+	currentExecutionID  string
+	currentAttemptID    string
+	currentFencingToken int64
+
+	stream workerStream
+
+	pendingAck chan assignmentAckDelivery
+	done       chan struct{}
+	closeOnce  sync.Once
 }
 
-var errLeaderSessionLost = errors.New("leader session lost")
+const defaultAssignmentAckTimeout = 3 * time.Second
+
+var (
+	ErrLeaderSessionLost    = errors.New("leader session lost")
+	ErrAssignmentRejected   = errors.New("assignment rejected")
+	ErrAssignmentAckTimeout = errors.New("assignment ack timeout")
+	ErrWorkerDisconnected   = errors.New("worker disconnected")
+	ErrInvalidAssignmentAck = errors.New("invalid assignment ack")
+	ErrNoIdleWorker         = errors.New("no idle workers")
+)
+
+type workerStream interface {
+	Send(*workerv1.SchedulerMessage) error
+	Recv() (*workerv1.WorkerMessage, error)
+}
+
+type assignmentAckDelivery struct {
+	ack     *workerv1.AssignmentAck
+	handled chan struct{}
+}
 
 type Scheduler struct {
-	client   *clientv3.Client
-	workers  map[string]*workerConn
-	mu       sync.Mutex
-	taskRepo task.ExecutionRepository
+	client               *clientv3.Client
+	workers              map[string]*workerConn
+	mu                   sync.Mutex
+	taskRepo             task.ExecutionRepository
+	assignmentAckTimeout time.Duration
 }
 
 func NewScheduler(endpoints []string, taskRepo task.ExecutionRepository) (*Scheduler, error) {
@@ -44,19 +73,31 @@ func NewScheduler(endpoints []string, taskRepo task.ExecutionRepository) (*Sched
 	}
 
 	return &Scheduler{
-		client:   client,
-		workers:  make(map[string]*workerConn),
-		taskRepo: taskRepo,
+		client:               client,
+		workers:              make(map[string]*workerConn),
+		taskRepo:             taskRepo,
+		assignmentAckTimeout: defaultAssignmentAckTimeout,
 	}, nil
 }
 
 func (s *Scheduler) Close() {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	for _, wc := range s.workers {
-		wc.conn.Close()
+		wc.close()
 	}
-	s.mu.Unlock()
-	s.client.Close()
+	_ = s.client.Close()
+}
+
+func (wc *workerConn) close() {
+	wc.closeOnce.Do(func() {
+		if wc.done != nil {
+			close(wc.done)
+		}
+		if wc.conn != nil {
+			_ = wc.conn.Close()
+		}
+	})
 }
 
 /*
@@ -102,7 +143,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			return ctx.Err()
 		}
 
-		if errors.Is(err, errLeaderSessionLost) {
+		if errors.Is(err, ErrLeaderSessionLost) {
 			slog.Warn("leader session lost, campaigning again")
 			continue
 		}
@@ -115,7 +156,10 @@ func (s *Scheduler) Run(ctx context.Context) error {
 持续 watch 已有 workers，并定时发送任务
 当父 context cancel 后会停止
 */
-func (s *Scheduler) runLeader(ctx context.Context, session *concurrency.Session) error {
+func (s *Scheduler) runLeader(
+	ctx context.Context,
+	session *concurrency.Session,
+) error {
 	leaderCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -149,20 +193,26 @@ func (s *Scheduler) runLeader(ctx context.Context, session *concurrency.Session)
 
 		case <-leaderCtx.Done():
 			if ctx.Err() == nil {
-				return errLeaderSessionLost
+				return ErrLeaderSessionLost
 			}
 			return ctx.Err()
 
 		case <-ticker.C:
-			mockTask := &workerv1.Task{
-				TaskId:  "mock" + uuid.NewString(),
-				Type:    "mock",
-				Payload: make([]byte, 0),
+			now := time.Now()
+
+			assignment := &workerv1.TaskAssignment{
+				TaskId:       "mock-task",
+				ExecutionId:  uuid.NewString(),
+				AttemptId:    uuid.NewString(),
+				FencingToken: now.UnixNano(),
+				TaskType:     "mock",
+				Payload:      []byte{},
+				DeadlineAt:   timestamppb.New(now.Add(30 * time.Second)),
 			}
 
-			if err := s.Dispatch(leaderCtx, mockTask); err != nil {
-				slog.Warn("failed to dispatch mock task",
-					slog.String("err", err.Error()),
+			if err := s.Dispatch(leaderCtx, assignment); err != nil {
+				slog.Warn("failed to dispatch mock assignment",
+					slog.String("error", err.Error()),
 				)
 			}
 		}
@@ -177,7 +227,7 @@ func (s *Scheduler) clearWorkers() {
 	defer s.mu.Unlock()
 
 	for key, worker := range s.workers {
-		_ = worker.conn.Close()
+		worker.close()
 		delete(s.workers, key)
 	}
 }
@@ -185,35 +235,202 @@ func (s *Scheduler) clearWorkers() {
 /*
 分发任务，同时记录当前 worker 的任务与状态
 */
-func (s *Scheduler) Dispatch(ctx context.Context, task *workerv1.Task) error {
-	s.mu.Lock()
-	wc := s.pickIdleWorker(ctx)
-	if wc == nil {
-		s.mu.Unlock()
-		return consts.ErrNoIdleWorker
+func (s *Scheduler) Dispatch(
+	ctx context.Context,
+	assignment *workerv1.TaskAssignment,
+) error {
+	if assignment == nil {
+		return errors.New("nil assignment")
 	}
-
-	wc.state = workerv1.WorkerState_WORKER_STATE_BUSY
-	wc.currentTask = task.TaskId
-	s.mu.Unlock()
-
-	err := wc.stream.Send(&workerv1.SchedulerMessage{
-		Body: &workerv1.SchedulerMessage_Task{Task: task},
-	})
-	if err != nil {
-		s.mu.Lock()
-		wc.state = workerv1.WorkerState_WORKER_STATE_IDLE
-		s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 
-	return nil
+	ackCh := make(chan assignmentAckDelivery, 1)
+
+	s.mu.Lock()
+
+	wc := s.pickIdleWorker()
+	if wc == nil {
+		s.mu.Unlock()
+		return ErrNoIdleWorker
+	}
+	if wc.done == nil {
+		wc.done = make(chan struct{})
+	}
+
+	wc.state = workerv1.WorkerState_WORKER_STATE_BUSY
+	wc.currentExecutionID = assignment.ExecutionId
+	wc.currentAttemptID = assignment.AttemptId
+	wc.currentFencingToken = assignment.FencingToken
+	wc.pendingAck = ackCh
+
+	done := wc.done
+	s.mu.Unlock()
+
+	err := wc.stream.Send(&workerv1.SchedulerMessage{
+		Body: &workerv1.SchedulerMessage_Assignment{
+			Assignment: assignment,
+		},
+	})
+	if err != nil {
+		s.abandonPendingAssignment(wc, assignment, ackCh)
+		return fmt.Errorf("failed to send assignment: %w", err)
+	}
+
+	timeout := s.assignmentAckTimeout
+	if timeout <= 0 {
+		timeout = defaultAssignmentAckTimeout
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case delivery := <-ackCh:
+		err, closeWorker := s.completeAssignmentAck(
+			wc,
+			assignment,
+			ackCh,
+			delivery.ack,
+		)
+
+		close(delivery.handled)
+
+		if closeWorker {
+			wc.close()
+		}
+		return err
+
+	case <-timer.C:
+		s.abandonPendingAssignment(wc, assignment, ackCh)
+		return ErrAssignmentAckTimeout
+
+	case <-ctx.Done():
+		s.abandonPendingAssignment(wc, assignment, ackCh)
+		return ctx.Err()
+
+	case <-done:
+		return ErrWorkerDisconnected
+	}
+}
+
+func workerHasAssignment(
+	wc *workerConn,
+	executionId string,
+	attemptId string,
+	fencingToken int64,
+) bool {
+	return wc.currentExecutionID == executionId &&
+		wc.currentAttemptID == attemptId &&
+		wc.currentFencingToken == fencingToken
+}
+
+func clearWorkerAssignment(wc *workerConn) {
+	wc.state = workerv1.WorkerState_WORKER_STATE_IDLE
+	wc.currentExecutionID = ""
+	wc.currentAttemptID = ""
+	wc.currentFencingToken = 0
+	wc.pendingAck = nil
+}
+
+func (s *Scheduler) completeAssignmentAck(
+	wc *workerConn,
+	assignment *workerv1.TaskAssignment,
+	ackCh chan assignmentAckDelivery,
+	ack *workerv1.AssignmentAck,
+) (err error, closeWorker bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if ack == nil ||
+		wc.pendingAck != ackCh ||
+		!workerHasAssignment(wc, assignment.ExecutionId, assignment.AttemptId, assignment.FencingToken) {
+		return ErrInvalidAssignmentAck, true
+	}
+
+	wc.pendingAck = nil
+
+	switch ack.Status {
+	case workerv1.AssignmentAckStatus_ASSIGNMENT_ACK_STATUS_ACCEPTED:
+		return nil, false
+	case workerv1.AssignmentAckStatus_ASSIGNMENT_ACK_STATUS_REJECTED:
+		clearWorkerAssignment(wc)
+		if ack.Reason == "" {
+			return ErrAssignmentRejected, false
+		}
+		return fmt.Errorf(
+			"%w: %s",
+			ErrAssignmentRejected,
+			ack.Reason,
+		), false
+	default:
+		return ErrInvalidAssignmentAck, true
+	}
+}
+
+func (s *Scheduler) abandonPendingAssignment(
+	wc *workerConn,
+	assignment *workerv1.TaskAssignment,
+	ackCh chan assignmentAckDelivery,
+) {
+	s.mu.Lock()
+
+	if wc.pendingAck == ackCh && workerHasAssignment(wc, assignment.ExecutionId, assignment.AttemptId, assignment.FencingToken) {
+		wc.pendingAck = nil
+	}
+	s.mu.Unlock()
+
+	wc.close()
+}
+
+func (s *Scheduler) deliverAssignmentAck(
+	key string,
+	expected *workerConn,
+	ack *workerv1.AssignmentAck,
+) bool {
+	if ack == nil {
+		return false
+	}
+	s.mu.Lock()
+	wc, exists := s.workers[key]
+	matched := exists &&
+		wc == expected &&
+		wc.pendingAck != nil &&
+		workerHasAssignment(wc, ack.ExecutionId, ack.AttemptId, ack.FencingToken)
+
+	if !matched {
+		s.mu.Unlock()
+		return false
+	}
+
+	ackCh := wc.pendingAck
+	done := wc.done
+	s.mu.Unlock()
+
+	delivery := assignmentAckDelivery{
+		ack:     ack,
+		handled: make(chan struct{}),
+	}
+
+	select {
+	case ackCh <- delivery:
+	case <-done:
+		return false
+	}
+
+	select {
+	case <-delivery.handled:
+		return true
+	case <-done:
+		return false
+	}
 }
 
 /*
 选取目前为空闲状态的 worker
 */
-func (s *Scheduler) pickIdleWorker(ctx context.Context) *workerConn {
+func (s *Scheduler) pickIdleWorker() *workerConn {
 	for _, wc := range s.workers {
 		if wc.state == workerv1.WorkerState_WORKER_STATE_IDLE {
 			return wc
@@ -338,7 +555,7 @@ func (s *Scheduler) removeWorkerFromSnapshot(snapshot map[string]struct{}) {
 			continue
 		}
 
-		_ = worker.conn.Close()
+		worker.close()
 		delete(s.workers, key)
 	}
 }
@@ -381,18 +598,26 @@ func (s *Scheduler) addWorker(ctx context.Context, key string, addr string) {
 		return
 	}
 
-	s.workers[key] = &workerConn{addr: addr, conn: conn, stream: stream, state: workerv1.WorkerState_WORKER_STATE_IDLE}
-	slog.Info("worker connected",
-		slog.String("key", key),
-	)
+	wc := &workerConn{
+		addr:   addr,
+		conn:   conn,
+		stream: stream,
+		state:  workerv1.WorkerState_WORKER_STATE_IDLE,
+		done:   make(chan struct{}),
+	}
 
-	go s.handleWorkerStream(key, s.workers[key], stream)
+	s.workers[key] = wc
+	go s.handleWorkerStream(key, wc, stream)
 }
 
 /*
 接收 Worker 发来的心跳与 Result 并处理
 */
-func (s *Scheduler) handleWorkerStream(key string, worker *workerConn, stream workerv1.WorkerService_ConnectClient) {
+func (s *Scheduler) handleWorkerStream(
+	key string,
+	worker *workerConn,
+	stream workerStream,
+) {
 	for {
 		msg, err := stream.Recv()
 		if err != nil {
@@ -406,26 +631,90 @@ func (s *Scheduler) handleWorkerStream(key string, worker *workerConn, stream wo
 
 		switch body := msg.Body.(type) {
 		case *workerv1.WorkerMessage_Heartbeat:
-			slog.Info("[heartbeat]",
+			heartbeat := body.Heartbeat
+			if heartbeat == nil {
+				slog.Warn("received empty worker heartbeat",
+					slog.String("key", key),
+				)
+				continue
+			}
+			slog.Info("worker heartbeat",
 				slog.String("worker_id", msg.WorkerId),
-				slog.Any("state", body.Heartbeat.State),
-				slog.String("task_id", body.Heartbeat.CurrentTask),
+				slog.Any("state", heartbeat.State),
+				slog.String("execution_id", heartbeat.CurrentExecutionId),
+				slog.String("attempt_id", heartbeat.CurrentAttemptId),
+				slog.Int64("fencing_token", heartbeat.CurrentFencingToken),
 			)
+
+		case *workerv1.WorkerMessage_Ack:
+			ack := body.Ack
+			if ack == nil {
+				slog.Warn("received empty assignment ack",
+					slog.String("key", key),
+				)
+				continue
+			}
+
+			if !s.deliverAssignmentAck(key, worker, ack) {
+				slog.Warn("received stale assignment ack",
+					slog.String("worker_id", msg.WorkerId),
+					slog.String("execution_id", ack.ExecutionId),
+					slog.String("attempt_id", ack.AttemptId),
+					slog.Int64("fencing_token", ack.FencingToken),
+				)
+				continue
+			}
+			slog.Info("assignment ack",
+				slog.String("worker_id", msg.WorkerId),
+				slog.String("execution_id", ack.ExecutionId),
+				slog.String("attempt_id", ack.AttemptId),
+				slog.Int64("fencing_token", ack.FencingToken),
+				slog.Any("status", ack.Status),
+				slog.String("reason", ack.Reason),
+			)
+
 		case *workerv1.WorkerMessage_Result:
+			result := body.Result
+			if result == nil {
+				slog.Warn("received empty task result",
+					slog.String("key", key),
+				)
+				continue
+			}
+
 			s.mu.Lock()
 			wc, exists := s.workers[key]
-			if exists {
-				if body.Result.Status != workerv1.TaskResultStatus_TASK_RESULT_STATUS_REJECTED &&
-					wc.currentTask == body.Result.TaskId {
-					wc.state = workerv1.WorkerState_WORKER_STATE_IDLE
-					wc.currentTask = ""
-				}
+			matched := exists && wc == worker && workerHasAssignment(wc, result.ExecutionId, result.AttemptId, result.FencingToken)
+			resultBeforeAck := matched && wc.pendingAck != nil
+			if matched && !resultBeforeAck {
+				clearWorkerAssignment(wc)
 			}
 			s.mu.Unlock()
-			slog.Info("[result]",
+
+			if resultBeforeAck {
+				slog.Error("received result before assignment ack was handled",
+					slog.String("worker_id", msg.WorkerId),
+					slog.String("execution_id", result.ExecutionId),
+					slog.String("attempt_id", result.AttemptId),
+				)
+			}
+
+			if !matched {
+				slog.Warn("received stale result result",
+					slog.String("worker_id", msg.WorkerId),
+					slog.String("execution_id", result.ExecutionId),
+					slog.String("attempt_id", result.AttemptId),
+					slog.Int64("fencing_token", result.FencingToken),
+				)
+				continue
+			}
+			slog.Info("task result received",
 				slog.String("worker_id", msg.WorkerId),
-				slog.String("task_id", body.Result.TaskId),
-				slog.Bool("success", body.Result.Success),
+				slog.String("execution_id", result.ExecutionId),
+				slog.String("attempt_id", result.AttemptId),
+				slog.Int64("fencing_token", result.FencingToken),
+				slog.Any("status", result.Status),
+				slog.String("error", result.Error),
 			)
 		}
 	}
@@ -439,7 +728,7 @@ func (s *Scheduler) removeWorker(key string, expected *workerConn) {
 	defer s.mu.Unlock()
 
 	if wc, exists := s.workers[key]; exists && wc == expected {
-		wc.conn.Close()
+		wc.close()
 		delete(s.workers, key)
 		slog.Info("worker disconnected",
 			slog.String("key", key),
@@ -455,7 +744,7 @@ func (s *Scheduler) removeWorkerByKey(key string) {
 	defer s.mu.Unlock()
 
 	if wc, exists := s.workers[key]; exists {
-		wc.conn.Close()
+		wc.close()
 		delete(s.workers, key)
 		slog.Info("worker disconnected",
 			slog.String("key", key),

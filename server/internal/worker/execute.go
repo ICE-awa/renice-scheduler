@@ -9,30 +9,31 @@ import (
 type Executor interface {
 	Execute(
 		ctx context.Context,
-		task *workerv1.Task,
+		assignment *workerv1.TaskAssignment,
 	) *workerv1.TaskResult
 }
 
 type ExecutorFunc func(
 	ctx context.Context,
-	task *workerv1.Task,
+	assignment *workerv1.TaskAssignment,
 ) *workerv1.TaskResult
 
 func (f ExecutorFunc) Execute(
 	ctx context.Context,
-	task *workerv1.Task,
+	assignment *workerv1.TaskAssignment,
 ) *workerv1.TaskResult {
-	return f(ctx, task)
+	return f(ctx, assignment)
 }
 
 func defaultExecute(
 	ctx context.Context,
-	task *workerv1.Task,
+	assignment *workerv1.TaskAssignment,
 ) *workerv1.TaskResult {
 	return &workerv1.TaskResult{
-		TaskId:  task.TaskId,
-		Success: true,
-		Output:  []byte{},
-		Status:  workerv1.TaskResultStatus_TASK_RESULT_STATUS_COMPLETED,
+		ExecutionId:  assignment.ExecutionId,
+		AttemptId:    assignment.AttemptId,
+		FencingToken: assignment.FencingToken,
+		Status:       workerv1.TaskResultStatus_TASK_RESULT_STATUS_COMPLETED,
+		Output:       []byte{},
 	}
 }
