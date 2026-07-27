@@ -7,10 +7,15 @@ import (
 )
 
 var (
-	ErrTaskNotFound        = errors.New("task not found")
-	ErrTaskUnavailable     = errors.New("task is disabled or archived")
-	ErrIdempotencyConflict = errors.New("idempotency key belongs to another request")
-	ErrNoPendingExecution  = errors.New("no pending execution")
+	ErrTaskNotFound           = errors.New("task not found")
+	ErrTaskUnavailable        = errors.New("task is disabled or archived")
+	ErrIdempotencyConflict    = errors.New("idempotency key belongs to another request")
+	ErrNoPendingExecution     = errors.New("no pending execution")
+	ErrInvalidTransitionInput = errors.New("invalid transition input")
+	ErrAttemptStateConflict   = errors.New("attempt state conflict")
+	ErrExecutionStateConflict = errors.New("execution state conflict")
+	ErrInvalidTerminalStatus  = errors.New("invalid terminal status")
+	ErrNoRecoverableAttempt   = errors.New("no recoverable attempt")
 )
 
 type CreateManualExecutionInput struct {
@@ -39,11 +44,27 @@ type ExecutionRepository interface {
 		ctx context.Context,
 		input ScheduleNextExecutionInput,
 	) (*ScheduledExecution, error)
+
+	MarkExecutionRunning(
+		ctx context.Context,
+		input MarkExecutionRunningInput,
+	) error
+
+	CompleteExecution(
+		ctx context.Context,
+		input CompleteExecutionInput,
+	) error
+
+	RecoverExpiredAttempt(
+		ctx context.Context,
+		input RecoverExpiredAttemptInput,
+	) (*RecoveryResult, error)
 }
 
 type ScheduleNextExecutionInput struct {
-	Now     time.Time
-	ActorID string
+	Now           time.Time
+	AckDeadlineAt time.Time
+	ActorID       string
 }
 
 type ScheduledExecution struct {
@@ -58,23 +79,52 @@ type ScheduledExecution struct {
 	RetryBackoffSeconds int
 	Attempt             ScheduledAttempt
 }
-
-type AttemptStatus string
-
-const (
-	AttemptStatusScheduled AttemptStatus = "scheduled"
-	AttemptStatusRunning   AttemptStatus = "running"
-	AttemptStatusSuccess   AttemptStatus = "success"
-	AttemptStatusFailed    AttemptStatus = "failed"
-	AttemptStatusTimeout   AttemptStatus = "timeout"
-	AttemptStatusCancelled AttemptStatus = "cancelled"
-	AttemptStatusRejected  AttemptStatus = "rejected"
-)
-
 type ScheduledAttempt struct {
-	ID           string
-	Number       int
-	Status       AttemptStatus
+	ID            string
+	Number        int
+	Status        AttemptStatus
+	FencingToken  int64
+	AckDeadlineAt time.Time
+	CreatedAt     time.Time
+}
+
+type MarkExecutionRunningInput struct {
+	ExecutionID  string
+	AttemptID    string
 	FencingToken int64
-	CreatedAt    time.Time
+	WorkerID     string
+	StartedAt    time.Time
+	DeadlineAt   time.Time
+	ActorID      string
+}
+
+type CompleteExecutionInput struct {
+	ExecutionID  string
+	AttemptID    string
+	FencingToken int64
+	Status       Status
+	Output       []byte
+	ErrorMessage string
+	FinishedAt   time.Time
+	WorkerID     string
+}
+
+type RecoverExpiredAttemptInput struct {
+	Now     time.Time
+	ActorID string
+}
+
+type RecoveryResult struct {
+	ExecutionID string
+	AttemptID   string
+	AttemptNo   int
+	WorkerID    string
+
+	PreviousExecutionStatus Status
+	ExecutionStatus         Status
+
+	PreviousAttemptStatus AttemptStatus
+	AttemptStatus         AttemptStatus
+
+	NextDispatchAt *time.Time
 }

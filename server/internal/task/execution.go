@@ -32,8 +32,11 @@ var allowedTransitions = map[Status]map[Status]struct{}{
 	},
 	StatusScheduled: {
 		StatusRunning: {},
+		StatusPending: {},
+		StatusFailed:  {},
 	},
 	StatusRunning: {
+		StatusPending:   {},
 		StatusSuccess:   {},
 		StatusFailed:    {},
 		StatusTimeout:   {},

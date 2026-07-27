@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 	"testing"
 	"time"
 
 	workerv1 "github.com/ICE-awa/renice-scheduler/gen/worker/v1"
+	"github.com/ICE-awa/renice-scheduler/internal/task"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -49,6 +51,138 @@ func (f *fakeWorkerStream) Recv() (
 	return event.msg, event.err
 }
 
+// fakeExecutionRepository 让 Scheduler 单测能够观察持久化调用，
+// 不需要启动 PostgreSQL 或 etcd。
+type fakeExecutionRepository struct {
+	mu sync.Mutex
+
+	scheduled   *task.ScheduledExecution
+	scheduleErr error
+	markErr     error
+	completeErr error
+
+	scheduleInputs []task.ScheduleNextExecutionInput
+	markInputs     []task.MarkExecutionRunningInput
+	completeInputs []task.CompleteExecutionInput
+
+	markStarted     chan struct{}
+	markGate        <-chan struct{}
+	completeStarted chan struct{}
+	completeGate    <-chan struct{}
+}
+
+type fakeRepositorySnapshot struct {
+	scheduleInputs []task.ScheduleNextExecutionInput
+	markInputs     []task.MarkExecutionRunningInput
+	completeInputs []task.CompleteExecutionInput
+}
+
+func (r *fakeExecutionRepository) CreateManualExecution(
+	_ context.Context,
+	_ task.CreateManualExecutionInput,
+) (*task.ExecutionRecord, error) {
+	return nil, errors.New("unexpected CreateManualExecution call")
+}
+
+func (r *fakeExecutionRepository) ScheduleNextExecution(
+	_ context.Context,
+	input task.ScheduleNextExecutionInput,
+) (*task.ScheduledExecution, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.scheduleInputs = append(r.scheduleInputs, input)
+	if r.scheduleErr != nil {
+		return nil, r.scheduleErr
+	}
+	if r.scheduled == nil {
+		return nil, task.ErrNoPendingExecution
+	}
+
+	copy := *r.scheduled
+	copy.TaskPayload = append([]byte(nil), r.scheduled.TaskPayload...)
+	return &copy, nil
+}
+
+func (r *fakeExecutionRepository) MarkExecutionRunning(
+	ctx context.Context,
+	input task.MarkExecutionRunningInput,
+) error {
+	r.mu.Lock()
+	r.markInputs = append(r.markInputs, input)
+	err := r.markErr
+	started := r.markStarted
+	gate := r.markGate
+	r.mu.Unlock()
+
+	notifyTestChannel(started)
+
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	return err
+}
+
+func (r *fakeExecutionRepository) CompleteExecution(
+	ctx context.Context,
+	input task.CompleteExecutionInput,
+) error {
+	r.mu.Lock()
+	r.completeInputs = append(r.completeInputs, input)
+	err := r.completeErr
+	started := r.completeStarted
+	gate := r.completeGate
+	r.mu.Unlock()
+
+	notifyTestChannel(started)
+
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	return err
+}
+
+func (r *fakeExecutionRepository) snapshot() fakeRepositorySnapshot {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return fakeRepositorySnapshot{
+		scheduleInputs: append(
+			[]task.ScheduleNextExecutionInput(nil),
+			r.scheduleInputs...,
+		),
+		markInputs: append(
+			[]task.MarkExecutionRunningInput(nil),
+			r.markInputs...,
+		),
+		completeInputs: append(
+			[]task.CompleteExecutionInput(nil),
+			r.completeInputs...,
+		),
+	}
+}
+
+func notifyTestChannel(ch chan<- struct{}) {
+	if ch == nil {
+		return
+	}
+
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
 type schedulerTestHarness struct {
 	scheduler   *Scheduler
 	worker      *workerConn
@@ -61,12 +195,22 @@ func newSchedulerTestHarness(
 	t *testing.T,
 	ackTimeout time.Duration,
 ) *schedulerTestHarness {
+	return newSchedulerTestHarnessWithRepository(t, ackTimeout, nil)
+}
+
+func newSchedulerTestHarnessWithRepository(
+	t *testing.T,
+	ackTimeout time.Duration,
+	taskRepo task.ExecutionRepository,
+) *schedulerTestHarness {
 	t.Helper()
 
 	stream := newFakeWorkerStream()
 
 	worker := &workerConn{
+		id:     "worker-test",
 		addr:   "worker-test:9000",
+		ctx:    context.Background(),
 		state:  workerv1.WorkerState_WORKER_STATE_IDLE,
 		stream: stream,
 		done:   make(chan struct{}),
@@ -79,6 +223,7 @@ func newSchedulerTestHarness(
 			workerKey: worker,
 		},
 		assignmentAckTimeout: ackTimeout,
+		taskRepo:             taskRepo,
 	}
 
 	handlerDone := make(chan struct{})
@@ -139,6 +284,19 @@ func startDispatch(
 	return resultCh
 }
 
+func startDispatchNextExecution(
+	ctx context.Context,
+	h *schedulerTestHarness,
+) <-chan error {
+	resultCh := make(chan error, 1)
+
+	go func() {
+		resultCh <- h.scheduler.DispatchNextExecution(ctx)
+	}()
+
+	return resultCh
+}
+
 func waitSentAssignment(
 	t *testing.T,
 	h *schedulerTestHarness,
@@ -182,6 +340,30 @@ func sendAssignmentAck(
 					FencingToken: assignment.FencingToken,
 					Status:       status,
 					Reason:       reason,
+				},
+			},
+		},
+	}
+}
+
+func sendTaskResult(
+	h *schedulerTestHarness,
+	assignment *workerv1.TaskAssignment,
+	status workerv1.TaskResultStatus,
+	output []byte,
+	errorMessage string,
+) {
+	h.stream.recvCh <- fakeRecvEvent{
+		msg: &workerv1.WorkerMessage{
+			WorkerId: "worker-test",
+			Body: &workerv1.WorkerMessage_Result{
+				Result: &workerv1.TaskResult{
+					ExecutionId:  assignment.ExecutionId,
+					AttemptId:    assignment.AttemptId,
+					FencingToken: assignment.FencingToken,
+					Status:       status,
+					Output:       output,
+					Error:        errorMessage,
 				},
 			},
 		},
@@ -251,6 +433,66 @@ func assertChannelClosed(
 	case <-ch:
 	default:
 		t.Fatal("channel is open, want closed")
+	}
+}
+
+func waitForTestSignal(t *testing.T, ch <-chan struct{}, name string) {
+	t.Helper()
+
+	select {
+	case <-ch:
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for %s", name)
+	}
+}
+
+func waitForWorkerState(
+	t *testing.T,
+	h *schedulerTestHarness,
+	want workerv1.WorkerState,
+) {
+	t.Helper()
+
+	deadline := time.NewTimer(time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		if got := snapshotWorker(h.scheduler, h.worker); got.state == want {
+			return
+		}
+
+		select {
+		case <-deadline.C:
+			got := snapshotWorker(h.scheduler, h.worker)
+			t.Fatalf("worker state = %v, want %v", got.state, want)
+		case <-ticker.C:
+		}
+	}
+}
+
+func waitForWorkerRemoval(t *testing.T, h *schedulerTestHarness) {
+	t.Helper()
+
+	deadline := time.NewTimer(time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		h.scheduler.mu.Lock()
+		_, exists := h.scheduler.workers[h.workerKey]
+		h.scheduler.mu.Unlock()
+		if !exists {
+			return
+		}
+
+		select {
+		case <-deadline.C:
+			t.Fatal("worker was not removed")
+		case <-ticker.C:
+		}
 	}
 }
 
@@ -492,4 +734,441 @@ func TestDispatchTimesOutWaitingForAck(t *testing.T) {
 
 	// 不确定状态必须关闭连接，等待 Worker 被移除和任务恢复。
 	assertChannelClosed(t, h.worker.done)
+}
+
+func TestResultStatusToExecutionStatus(t *testing.T) {
+	testCases := []struct {
+		name    string
+		input   workerv1.TaskResultStatus
+		want    task.Status
+		wantErr error
+	}{
+		{
+			name:  "completed becomes success",
+			input: workerv1.TaskResultStatus_TASK_RESULT_STATUS_COMPLETED,
+			want:  task.StatusSuccess,
+		},
+		{
+			name:  "failed stays failed",
+			input: workerv1.TaskResultStatus_TASK_RESULT_STATUS_FAILED,
+			want:  task.StatusFailed,
+		},
+		{
+			name:  "timeout stays timeout",
+			input: workerv1.TaskResultStatus_TASK_RESULT_STATUS_TIMEOUT,
+			want:  task.StatusTimeout,
+		},
+		{
+			name:  "cancelled stays cancelled",
+			input: workerv1.TaskResultStatus_TASK_RESULT_STATUS_CANCELLED,
+			want:  task.StatusCancelled,
+		},
+		{
+			name:    "unspecified is rejected",
+			input:   workerv1.TaskResultStatus_TASK_RESULT_STATUS_UNSPECIFIED,
+			wantErr: ErrInvalidTaskResult,
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			got, err := resultStatusToExecutionStatus(testCase.input)
+			if !errors.Is(err, testCase.wantErr) {
+				t.Fatalf("error = %v, want %v", err, testCase.wantErr)
+			}
+			if got != testCase.want {
+				t.Fatalf("status = %q, want %q", got, testCase.want)
+			}
+		})
+	}
+}
+
+func TestDispatchNextExecutionDoesNotScheduleWithoutIdleWorker(t *testing.T) {
+	repo := &fakeExecutionRepository{
+		scheduled: newTestScheduledExecution("no-idle", 501),
+	}
+	h := newSchedulerTestHarnessWithRepository(t, time.Second, repo)
+
+	h.scheduler.mu.Lock()
+	h.worker.state = workerv1.WorkerState_WORKER_STATE_BUSY
+	h.scheduler.mu.Unlock()
+
+	err := h.scheduler.DispatchNextExecution(context.Background())
+	if !errors.Is(err, ErrNoIdleWorker) {
+		t.Fatalf("DispatchNextExecution() error = %v, want ErrNoIdleWorker", err)
+	}
+
+	if got := repo.snapshot(); len(got.scheduleInputs) != 0 {
+		t.Fatalf("ScheduleNextExecution() calls = %d, want 0", len(got.scheduleInputs))
+	}
+}
+
+func TestDispatchNextExecutionNoPendingReleasesWorker(t *testing.T) {
+	repo := &fakeExecutionRepository{
+		scheduleErr: task.ErrNoPendingExecution,
+	}
+	h := newSchedulerTestHarnessWithRepository(t, time.Second, repo)
+
+	err := h.scheduler.DispatchNextExecution(context.Background())
+	if !errors.Is(err, task.ErrNoPendingExecution) {
+		t.Fatalf(
+			"DispatchNextExecution() error = %v, want ErrNoPendingExecution",
+			err,
+		)
+	}
+
+	if got := repo.snapshot(); len(got.scheduleInputs) != 1 {
+		t.Fatalf("ScheduleNextExecution() calls = %d, want 1", len(got.scheduleInputs))
+	}
+
+	got := snapshotWorker(h.scheduler, h.worker)
+	if got.state != workerv1.WorkerState_WORKER_STATE_IDLE {
+		t.Fatalf("worker state = %v, want IDLE", got.state)
+	}
+	if got.executionID != "" || got.attemptID != "" || got.fencingToken != 0 {
+		t.Fatalf("worker reservation was not fully released: %+v", got)
+	}
+	if got.hasPendingAck {
+		t.Fatal("worker still has pending ACK after no pending execution")
+	}
+	assertChannelOpen(t, h.worker.done)
+}
+
+func TestDispatchNextExecutionAcceptedAckMarksRunning(t *testing.T) {
+	execution := newTestScheduledExecution("accepted", 601)
+	repo := &fakeExecutionRepository{scheduled: execution}
+	h := newSchedulerTestHarnessWithRepository(t, time.Second, repo)
+
+	resultCh := startDispatchNextExecution(context.Background(), h)
+	sent := waitSentAssignment(t, h)
+
+	if sent.TaskId != execution.TaskID ||
+		sent.ExecutionId != execution.ID ||
+		sent.AttemptId != execution.Attempt.ID ||
+		sent.FencingToken != execution.Attempt.FencingToken {
+		t.Fatalf("sent assignment does not match scheduled execution: %+v", sent)
+	}
+
+	sendAssignmentAck(
+		h,
+		sent,
+		workerv1.AssignmentAckStatus_ASSIGNMENT_ACK_STATUS_ACCEPTED,
+		"",
+	)
+
+	if err := waitDispatchResult(t, resultCh); err != nil {
+		t.Fatalf("DispatchNextExecution() error = %v, want nil", err)
+	}
+
+	gotRepo := repo.snapshot()
+	if len(gotRepo.scheduleInputs) != 1 {
+		t.Fatalf("ScheduleNextExecution() calls = %d, want 1", len(gotRepo.scheduleInputs))
+	}
+	if gotRepo.scheduleInputs[0].ActorID != "scheduler" {
+		t.Fatalf(
+			"schedule ActorID = %q, want scheduler",
+			gotRepo.scheduleInputs[0].ActorID,
+		)
+	}
+	if len(gotRepo.markInputs) != 1 {
+		t.Fatalf("MarkExecutionRunning() calls = %d, want 1", len(gotRepo.markInputs))
+	}
+
+	markInput := gotRepo.markInputs[0]
+	if markInput.ExecutionID != execution.ID ||
+		markInput.AttemptID != execution.Attempt.ID ||
+		markInput.FencingToken != execution.Attempt.FencingToken {
+		t.Fatalf("unexpected MarkExecutionRunning input: %+v", markInput)
+	}
+	if markInput.WorkerID != "worker-test" {
+		t.Fatalf("MarkExecutionRunning WorkerID = %q, want worker-test", markInput.WorkerID)
+	}
+	if markInput.ActorID != "scheduler" {
+		t.Fatalf("MarkExecutionRunning ActorID = %q, want scheduler", markInput.ActorID)
+	}
+	if markInput.StartedAt.IsZero() {
+		t.Fatal("MarkExecutionRunning StartedAt is zero")
+	}
+	if sent.DeadlineAt == nil || !markInput.DeadlineAt.Equal(sent.DeadlineAt.AsTime()) {
+		t.Fatalf(
+			"MarkExecutionRunning DeadlineAt = %v, want %v",
+			markInput.DeadlineAt,
+			sent.DeadlineAt,
+		)
+	}
+
+	gotWorker := snapshotWorker(h.scheduler, h.worker)
+	if gotWorker.state != workerv1.WorkerState_WORKER_STATE_BUSY {
+		t.Fatalf("worker state = %v, want BUSY", gotWorker.state)
+	}
+	if gotWorker.hasPendingAck {
+		t.Fatal("pending ACK still exists after accepted ACK was persisted")
+	}
+	assertChannelOpen(t, h.worker.done)
+}
+
+func TestTaskResultWaitsUntilAcceptedAckIsPersisted(t *testing.T) {
+	execution := newTestScheduledExecution("ack-barrier", 651)
+	markGate := make(chan struct{})
+	repo := &fakeExecutionRepository{
+		scheduled:       execution,
+		markStarted:     make(chan struct{}, 1),
+		markGate:        markGate,
+		completeStarted: make(chan struct{}, 1),
+	}
+	h := newSchedulerTestHarnessWithRepository(t, time.Second, repo)
+
+	resultCh := startDispatchNextExecution(context.Background(), h)
+	sent := waitSentAssignment(t, h)
+	sendAssignmentAck(
+		h,
+		sent,
+		workerv1.AssignmentAckStatus_ASSIGNMENT_ACK_STATUS_ACCEPTED,
+		"",
+	)
+	waitForTestSignal(t, repo.markStarted, "MarkExecutionRunning call")
+
+	// Result 已进入 stream 缓冲区，但 ACK 处理仍被 markGate 阻塞。
+	// handleWorkerStream 不得在这时调用 CompleteExecution。
+	sendTaskResult(
+		h,
+		sent,
+		workerv1.TaskResultStatus_TASK_RESULT_STATUS_COMPLETED,
+		[]byte("queued result"),
+		"",
+	)
+	if got := repo.snapshot(); len(got.completeInputs) != 0 {
+		t.Fatalf("CompleteExecution() calls = %d before running persisted, want 0", len(got.completeInputs))
+	}
+
+	close(markGate)
+	if err := waitDispatchResult(t, resultCh); err != nil {
+		t.Fatalf("DispatchNextExecution() error = %v, want nil", err)
+	}
+	waitForTestSignal(t, repo.completeStarted, "CompleteExecution call")
+	waitForWorkerState(t, h, workerv1.WorkerState_WORKER_STATE_IDLE)
+}
+
+func TestTaskResultPersistsBeforeWorkerReturnsIdle(t *testing.T) {
+	execution := newTestScheduledExecution("result-success", 701)
+	completeGate := make(chan struct{})
+	repo := &fakeExecutionRepository{
+		scheduled:       execution,
+		completeStarted: make(chan struct{}, 1),
+		completeGate:    completeGate,
+	}
+	h := newSchedulerTestHarnessWithRepository(t, time.Second, repo)
+
+	resultCh := startDispatchNextExecution(context.Background(), h)
+	sent := waitSentAssignment(t, h)
+	sendAssignmentAck(
+		h,
+		sent,
+		workerv1.AssignmentAckStatus_ASSIGNMENT_ACK_STATUS_ACCEPTED,
+		"",
+	)
+	if err := waitDispatchResult(t, resultCh); err != nil {
+		t.Fatalf("DispatchNextExecution() error = %v, want nil", err)
+	}
+
+	sendTaskResult(
+		h,
+		sent,
+		workerv1.TaskResultStatus_TASK_RESULT_STATUS_COMPLETED,
+		[]byte(`{"result":"ok"}`),
+		"",
+	)
+	waitForTestSignal(t, repo.completeStarted, "CompleteExecution call")
+
+	gotWorker := snapshotWorker(h.scheduler, h.worker)
+	if gotWorker.state != workerv1.WorkerState_WORKER_STATE_BUSY {
+		t.Fatalf("worker state = %v while persistence blocks, want BUSY", gotWorker.state)
+	}
+	if gotWorker.executionID != execution.ID ||
+		gotWorker.attemptID != execution.Attempt.ID ||
+		gotWorker.fencingToken != execution.Attempt.FencingToken {
+		t.Fatalf("worker assignment changed while persistence blocks: %+v", gotWorker)
+	}
+
+	gotRepo := repo.snapshot()
+	if len(gotRepo.completeInputs) != 1 {
+		t.Fatalf("CompleteExecution() calls = %d, want 1", len(gotRepo.completeInputs))
+	}
+	completeInput := gotRepo.completeInputs[0]
+	if completeInput.ExecutionID != execution.ID ||
+		completeInput.AttemptID != execution.Attempt.ID ||
+		completeInput.FencingToken != execution.Attempt.FencingToken {
+		t.Fatalf("unexpected CompleteExecution input: %+v", completeInput)
+	}
+	if completeInput.Status != task.StatusSuccess {
+		t.Fatalf("CompleteExecution Status = %q, want success", completeInput.Status)
+	}
+	if completeInput.WorkerID != "worker-test" {
+		t.Fatalf("CompleteExecution WorkerID = %q, want worker-test", completeInput.WorkerID)
+	}
+	if completeInput.FinishedAt.IsZero() {
+		t.Fatal("CompleteExecution FinishedAt is zero")
+	}
+
+	close(completeGate)
+	waitForWorkerState(t, h, workerv1.WorkerState_WORKER_STATE_IDLE)
+
+	gotWorker = snapshotWorker(h.scheduler, h.worker)
+	if gotWorker.executionID != "" ||
+		gotWorker.attemptID != "" ||
+		gotWorker.fencingToken != 0 ||
+		gotWorker.hasPendingAck {
+		t.Fatalf("worker was not fully released after result persistence: %+v", gotWorker)
+	}
+	assertChannelOpen(t, h.worker.done)
+}
+
+func TestDispatchNextExecutionMarkFailureClosesWorker(t *testing.T) {
+	markErr := errors.New("database unavailable while marking running")
+	markGate := make(chan struct{})
+	repo := &fakeExecutionRepository{
+		scheduled:   newTestScheduledExecution("mark-failure", 801),
+		markErr:     markErr,
+		markStarted: make(chan struct{}, 1),
+		markGate:    markGate,
+	}
+	h := newSchedulerTestHarnessWithRepository(t, time.Second, repo)
+
+	resultCh := startDispatchNextExecution(context.Background(), h)
+	sent := waitSentAssignment(t, h)
+	sendAssignmentAck(
+		h,
+		sent,
+		workerv1.AssignmentAckStatus_ASSIGNMENT_ACK_STATUS_ACCEPTED,
+		"",
+	)
+	waitForTestSignal(t, repo.markStarted, "MarkExecutionRunning call")
+
+	// Result 已经排在 ACK 后面，但 running 状态仍未成功持久化。
+	// 即使 MarkExecutionRunning 最终失败，这个 Result 也不能进入 CompleteExecution。
+	sendTaskResult(
+		h,
+		sent,
+		workerv1.TaskResultStatus_TASK_RESULT_STATUS_COMPLETED,
+		[]byte("must not be persisted"),
+		"",
+	)
+
+	// Result 后追加 EOF，确保断言时 handleWorkerStream 已经处理完消息队列。
+	h.stream.recvCh <- fakeRecvEvent{err: io.EOF}
+	close(markGate)
+
+	err := waitDispatchResult(t, resultCh)
+	if !errors.Is(err, markErr) {
+		t.Fatalf("DispatchNextExecution() error = %v, want wrapped %v", err, markErr)
+	}
+
+	select {
+	case <-h.handlerDone:
+	case <-time.After(time.Second):
+		t.Fatal("handleWorkerStream did not stop")
+	}
+
+	gotRepo := repo.snapshot()
+	if len(gotRepo.markInputs) != 1 {
+		t.Fatalf("MarkExecutionRunning() calls = %d, want 1", len(gotRepo.markInputs))
+	}
+	if len(gotRepo.completeInputs) != 0 {
+		t.Fatalf("CompleteExecution() calls = %d, want 0", len(gotRepo.completeInputs))
+	}
+	assertChannelClosed(t, h.worker.done)
+}
+
+func TestReplacingWorkerWakesPendingDispatch(t *testing.T) {
+	h := newSchedulerTestHarness(t, time.Second)
+	assignment := newSchedulerTestAssignment("replacement", 851)
+
+	resultCh := startDispatch(
+		context.Background(),
+		h,
+		assignment,
+	)
+	_ = waitSentAssignment(t, h)
+
+	// 模拟 etcd 中同一个 Worker key 的地址发生变化。
+	// 替换旧连接时必须关闭其 done，立即唤醒正在等待 ACK 的 Dispatch。
+	h.scheduler.mu.Lock()
+	h.scheduler.closeAndDeleteWorkerLocked(h.workerKey, h.worker)
+	h.scheduler.mu.Unlock()
+
+	err := waitDispatchResult(t, resultCh)
+	if !errors.Is(err, ErrWorkerDisconnected) {
+		t.Fatalf(
+			"Dispatch() error = %v, want ErrWorkerDisconnected",
+			err,
+		)
+	}
+
+	assertChannelClosed(t, h.worker.done)
+}
+
+func TestTaskResultPersistenceFailureRemovesWorker(t *testing.T) {
+	completeErr := errors.New("database unavailable while completing")
+	repo := &fakeExecutionRepository{
+		scheduled:   newTestScheduledExecution("complete-failure", 901),
+		completeErr: completeErr,
+	}
+	h := newSchedulerTestHarnessWithRepository(t, time.Second, repo)
+
+	resultCh := startDispatchNextExecution(context.Background(), h)
+	sent := waitSentAssignment(t, h)
+	sendAssignmentAck(
+		h,
+		sent,
+		workerv1.AssignmentAckStatus_ASSIGNMENT_ACK_STATUS_ACCEPTED,
+		"",
+	)
+	if err := waitDispatchResult(t, resultCh); err != nil {
+		t.Fatalf("DispatchNextExecution() error = %v, want nil", err)
+	}
+
+	sendTaskResult(
+		h,
+		sent,
+		workerv1.TaskResultStatus_TASK_RESULT_STATUS_FAILED,
+		nil,
+		"executor failed",
+	)
+	waitForWorkerRemoval(t, h)
+
+	gotRepo := repo.snapshot()
+	if len(gotRepo.completeInputs) != 1 {
+		t.Fatalf("CompleteExecution() calls = %d, want 1", len(gotRepo.completeInputs))
+	}
+	if gotRepo.completeInputs[0].Status != task.StatusFailed {
+		t.Fatalf(
+			"CompleteExecution Status = %q, want failed",
+			gotRepo.completeInputs[0].Status,
+		)
+	}
+	assertChannelClosed(t, h.worker.done)
+}
+
+func newTestScheduledExecution(
+	id string,
+	fencingToken int64,
+) *task.ScheduledExecution {
+	return &task.ScheduledExecution{
+		ID:                  "execution-" + id,
+		TaskID:              "task-" + id,
+		Status:              task.StatusScheduled,
+		ScheduledAt:         time.Now().UTC(),
+		TaskType:            "http",
+		TaskPayload:         []byte(`{"url":"https://example.com"}`),
+		TimeoutSeconds:      30,
+		MaxAttempts:         3,
+		RetryBackoffSeconds: 5,
+		Attempt: task.ScheduledAttempt{
+			ID:           "attempt-" + id,
+			Number:       1,
+			Status:       task.AttemptStatusScheduled,
+			FencingToken: fencingToken,
+			CreatedAt:    time.Now().UTC(),
+		},
+	}
 }

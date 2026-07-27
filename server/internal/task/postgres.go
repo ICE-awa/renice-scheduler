@@ -77,11 +77,11 @@ FOR SHARE
 	err = tx.QueryRow(ctx, `
 INSERT INTO executions (
     id, task_id, idempotency_key, 
-    trigger_type, status, scheduled_at,
+    trigger_type, status, scheduled_at, next_dispatch_at
     task_type, task_payload, timeout_seconds, max_attempts, retry_backoff_seconds
 ) VALUES (
     $1, $2, $3,
-    'manual', 'pending', $4,
+    'manual', 'pending', $4, $4,
     $5, $6, $7, $8, $9
 ) ON CONFLICT (idempotency_key) DO NOTHING
 RETURNING
@@ -147,6 +147,11 @@ func (r *TaskRepository) ScheduleNextExecution(
 	ctx context.Context,
 	input ScheduleNextExecutionInput,
 ) (*ScheduledExecution, error) {
+	if input.Now.IsZero() ||
+		!input.AckDeadlineAt.After(input.Now) {
+		return nil, ErrInvalidTransitionInput
+	}
+
 	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("failed to begin transaction: %w", err)
@@ -162,15 +167,15 @@ WITH candidate AS (
 	SELECT id
 	FROM executions
     WHERE status = 'pending'
-      AND scheduled_at <= $1
-	ORDER BY scheduled_at, id
+      AND next_dispatch_at <= $1
+	ORDER BY next_dispatch_at, id
 	FOR UPDATE SKIP LOCKED
 	LIMIT 1
 )
 UPDATE executions AS e
 SET
 	status = 'scheduled',
-	updated_at = now()
+	updated_at = $1
 FROM candidate
 WHERE e.id = candidate.id
 RETURNING
@@ -195,17 +200,18 @@ RETURNING
 
 	err = tx.QueryRow(ctx, `
 INSERT INTO execution_attempts (
-	id, execution_id, attempt_no, status
+	id, execution_id, attempt_no, status, ack_deadline_at
 )
-SELECT $1, $2, (COALESCE(MAX(attempt_no), 0) + 1)::smallint, 'scheduled'
+SELECT $1, $2, (COALESCE(MAX(attempt_no), 0) + 1)::smallint, 'scheduled', $3
 FROM execution_attempts
 WHERE execution_id = $2
-RETURNING id, attempt_no, status, fencing_token, created_at
-	`, attemptID, execution.ID).Scan(
+RETURNING id, attempt_no, status, fencing_token, ack_deadline_at, created_at
+	`, attemptID, execution.ID, input.AckDeadlineAt).Scan(
 		&execution.Attempt.ID,
 		&execution.Attempt.Number,
 		&attemptStatus,
 		&execution.Attempt.FencingToken,
+		&execution.Attempt.AckDeadlineAt,
 		&execution.Attempt.CreatedAt,
 	)
 	if err != nil {
@@ -237,4 +243,172 @@ INSERT INTO execution_events(
 	}
 
 	return execution, nil
+}
+
+func (r *TaskRepository) MarkExecutionRunning(
+	ctx context.Context,
+	input MarkExecutionRunningInput,
+) error {
+	if input.ExecutionID == "" ||
+		input.AttemptID == "" ||
+		input.FencingToken <= 0 ||
+		input.WorkerID == "" ||
+		input.StartedAt.IsZero() ||
+		!input.DeadlineAt.After(input.StartedAt) {
+		return ErrInvalidTransitionInput
+	}
+
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	tag, err := tx.Exec(ctx, `
+UPDATE execution_attempts
+SET
+    status = 'running',
+    worker_id = $4,
+    started_at = $5,
+	deadline_at = $6,
+	updated_at = $5
+WHERE id = $2
+	AND execution_id = $1
+	AND fencing_token = $3
+	AND status = 'scheduled'
+	AND ack_deadline_at > $5
+	`, input.ExecutionID, input.AttemptID, input.FencingToken,
+		input.WorkerID, input.StartedAt, input.DeadlineAt)
+	if err != nil {
+		return fmt.Errorf("failed to mark attempt running: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrAttemptStateConflict
+	}
+
+	tag, err = tx.Exec(ctx, `
+UPDATE executions
+SET
+    status = 'running',
+    started_at = COALESCE(started_at, $2),
+    updated_at = $2
+WHERE id = $1
+	AND status = 'scheduled'
+	`, input.ExecutionID, input.StartedAt)
+	if err != nil {
+		return fmt.Errorf("failed to mark execution running: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrExecutionStateConflict
+	}
+
+	_, err = tx.Exec(ctx, `
+INSERT INTO execution_events (
+	execution_id, attempt_id, entity_type, event_type,
+    from_status, to_status, actor_type, actor_id, message
+) VALUES
+(
+	$1, NULL, 'execution', 'execution_started',
+	'scheduled', 'running', 'scheduler', NULLIF($3, ''), 'execution accepted by worker'
+),
+(
+	$1, $2, 'attempt', 'attempt_started',
+	'scheduled', 'running', 'scheduler', NULLIF($3, ''), 'execution attempt accepted by worker'
+)
+	`, input.ExecutionID, input.AttemptID, input.ActorID)
+	if err != nil {
+		return fmt.Errorf("failed to insert running events: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("failed to commit transaction: %w", err)
+	}
+	return nil
+}
+
+func (r *TaskRepository) CompleteExecution(
+	ctx context.Context,
+	input CompleteExecutionInput,
+) error {
+	if input.ExecutionID == "" ||
+		input.AttemptID == "" ||
+		input.FencingToken <= 0 ||
+		input.WorkerID == "" ||
+		input.FinishedAt.IsZero() {
+		return ErrInvalidTransitionInput
+	}
+
+	attemptStatus, err := terminalAttemptStatus(input.Status)
+	if err != nil {
+		return err
+	}
+
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	tag, err := tx.Exec(ctx, `
+UPDATE execution_attempts
+SET
+    status = $5,
+    output = $6,
+	error_message = NULLIF($7, ''),
+	finished_at = $8,
+	updated_at = $8
+WHERE id = $2
+  AND execution_id = $1
+	AND fencing_token = $3
+	AND worker_id = $4
+	AND status = 'running'
+	`, input.ExecutionID, input.AttemptID, input.FencingToken,
+		input.WorkerID, string(attemptStatus), input.Output,
+		input.ErrorMessage, input.FinishedAt)
+	if err != nil {
+		return fmt.Errorf("failed to complete execution attempt: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrAttemptStateConflict
+	}
+
+	tag, err = tx.Exec(ctx, `
+UPDATE executions
+SET
+    status = $2,
+    finished_at = $3,
+    updated_at = $3
+WHERE id = $1
+  AND status = 'running'
+	`, input.ExecutionID, string(input.Status), input.FinishedAt)
+	if err != nil {
+		return fmt.Errorf("failed to complete execution: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrExecutionStateConflict
+	}
+
+	_, err = tx.Exec(ctx, `
+INSERT INTO execution_events (
+	execution_id, attempt_id, entity_type, event_type,
+    from_status, to_status, actor_type, actor_id, message
+) VALUES
+(
+	$1, NULL, 'execution', 'execution_finished',
+	'running', $3, 'worker', NULLIF($5, ''), 'worker reported a terminal execution result'
+),
+(
+	$1, $2, 'attempt', 'attempt_finished',
+	'running', $4, 'worker', NULLIF($5, ''), 'worker reported a terminal attempt result'
+)
+	`, input.ExecutionID, input.AttemptID, string(input.Status), string(attemptStatus), input.WorkerID)
+	if err != nil {
+		return fmt.Errorf("failed to insert completion events: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("failed to commit transaction: %w", err)
+	}
+
+	return nil
 }
