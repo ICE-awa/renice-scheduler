@@ -41,6 +41,8 @@ type workerConn struct {
 const (
 	defaultAssignmentAckTimeout = 3 * time.Second
 	defaultResultPersistTimeout = 5 * time.Second
+	defaultRecoveryTimeout      = 5 * time.Second
+	defaultRecoveryInterval     = time.Second
 )
 
 var (
@@ -70,6 +72,7 @@ type Scheduler struct {
 	mu                   sync.Mutex
 	taskRepo             task.ExecutionRepository
 	assignmentAckTimeout time.Duration
+	recoveryInterval     time.Duration
 }
 
 func NewScheduler(endpoints []string, taskRepo task.ExecutionRepository) (*Scheduler, error) {
@@ -85,6 +88,7 @@ func NewScheduler(endpoints []string, taskRepo task.ExecutionRepository) (*Sched
 		workers:              make(map[string]*workerConn),
 		taskRepo:             taskRepo,
 		assignmentAckTimeout: defaultAssignmentAckTimeout,
+		recoveryInterval:     defaultRecoveryInterval,
 	}, nil
 }
 
@@ -177,9 +181,16 @@ func (s *Scheduler) runLeader(
 		s.watchWorkers(leaderCtx)
 	}()
 
+	recoveryDone := make(chan struct{})
+	go func() {
+		defer close(recoveryDone)
+		s.runRecoveryLoop(leaderCtx)
+	}()
+
 	defer func() {
 		cancel()
 		<-watchDone
+		<-recoveryDone
 		s.clearWorkers()
 	}()
 
@@ -201,6 +212,98 @@ func (s *Scheduler) runLeader(
 			s.dispatchAvailableExecutions(leaderCtx)
 		}
 	}
+}
+
+func (s *Scheduler) runRecoveryLoop(ctx context.Context) {
+	if s.taskRepo == nil {
+		<-ctx.Done()
+		return
+	}
+
+	interval := s.recoveryInterval
+	if interval <= 0 {
+		interval = defaultRecoveryInterval
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		if err := s.recoverExpiredAttempts(ctx); err != nil && ctx.Err() == nil {
+			slog.Error("failed to recover expired attempts",
+				slog.String("error", err.Error()),
+			)
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (s *Scheduler) recoverExpiredAttempts(ctx context.Context) error {
+	for {
+		queryCtx, cancel := context.WithTimeout(ctx, defaultRecoveryTimeout)
+
+		result, err := s.taskRepo.RecoverExpiredAttempt(
+			queryCtx,
+			task.RecoverExpiredAttemptInput{
+				Now:     time.Now().UTC(),
+				ActorID: "scheduler",
+			},
+		)
+		cancel()
+
+		if errors.Is(err, task.ErrNoRecoverableAttempt) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if result == nil {
+			return errors.New("repository returned nil recovery result")
+		}
+
+		workerRetired := s.retireRecoveredWorker(result)
+
+		slog.Warn("expired execution attempt recovered",
+			slog.String("execution_id", result.ExecutionID),
+			slog.String("attempt_id", result.AttemptID),
+			slog.Int("attempt_no", result.AttemptNo),
+			slog.String("from_status", string(result.PreviousAttemptStatus)),
+			slog.String("to_status", string(result.AttemptStatus)),
+			slog.String("execution_status", string(result.ExecutionStatus)),
+			slog.Bool("worker_retired", workerRetired),
+			slog.Any("next_dispatch_at", result.NextDispatchAt),
+		)
+	}
+}
+
+func (s *Scheduler) retireRecoveredWorker(result *task.RecoveryResult) bool {
+	if result == nil ||
+		result.PreviousAttemptStatus != task.AttemptStatusRunning ||
+		result.WorkerID == "" {
+		return false
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for key, worker := range s.workers {
+		if worker == nil ||
+			worker.id != result.WorkerID ||
+			worker.currentExecutionID != result.ExecutionID ||
+			worker.currentAttemptID != result.AttemptID {
+			continue
+		}
+
+		s.closeAndDeleteWorkerLocked(key, worker)
+		return true
+	}
+
+	return false
 }
 
 func (s *Scheduler) dispatchAvailableExecutions(ctx context.Context) {
@@ -236,12 +339,20 @@ func (s *Scheduler) DispatchNextExecution(ctx context.Context) error {
 		return err
 	}
 
+	ackTimeout := s.assignmentAckTimeout
+	if ackTimeout <= 0 {
+		ackTimeout = defaultAssignmentAckTimeout
+	}
+
 	now := time.Now().UTC()
+	ackDeadlineAt := now.Add(ackTimeout)
+
 	execution, err := s.taskRepo.ScheduleNextExecution(
 		ctx,
 		task.ScheduleNextExecutionInput{
-			Now:     now,
-			ActorID: "scheduler",
+			Now:           now,
+			AckDeadlineAt: ackDeadlineAt,
+			ActorID:       "scheduler",
 		},
 	)
 	if err != nil {
@@ -267,6 +378,7 @@ func (s *Scheduler) DispatchNextExecution(ctx context.Context) error {
 		ctx,
 		worker,
 		assignment,
+		execution.Attempt.AckDeadlineAt,
 		func() error {
 			startedAt := time.Now().UTC()
 
@@ -305,13 +417,14 @@ func (s *Scheduler) Dispatch(
 		return err
 	}
 
-	return s.dispatchReserved(ctx, worker, assignment, nil)
+	return s.dispatchReserved(ctx, worker, assignment, time.Time{}, nil)
 }
 
 func (s *Scheduler) dispatchReserved(
 	ctx context.Context,
 	worker *workerConn,
 	assignment *workerv1.TaskAssignment,
+	ackDeadlineAt time.Time,
 	onAccepted func() error,
 ) error {
 	if assignment == nil {
@@ -364,12 +477,21 @@ func (s *Scheduler) dispatchReserved(
 		return fmt.Errorf("failed to send assignment: %w", err)
 	}
 
-	timeout := s.assignmentAckTimeout
-	if timeout <= 0 {
-		timeout = defaultAssignmentAckTimeout
+	waitDuration := s.assignmentAckTimeout
+	if waitDuration <= 0 {
+		waitDuration = defaultAssignmentAckTimeout
 	}
 
-	timer := time.NewTimer(timeout)
+	if !ackDeadlineAt.IsZero() {
+		waitDuration = time.Until(ackDeadlineAt)
+	}
+
+	if waitDuration <= 0 {
+		s.abandonPendingAssignment(worker, assignment, ackCh)
+		return ErrAssignmentAckTimeout
+	}
+
+	timer := time.NewTimer(waitDuration)
 	defer timer.Stop()
 
 	select {
@@ -955,6 +1077,26 @@ func (s *Scheduler) handleWorkerStream(
 			}
 
 			if err := s.completeExecutionFromResult(worker, result); err != nil {
+				if errors.Is(err, task.ErrAttemptStateConflict) ||
+					errors.Is(err, task.ErrExecutionStateConflict) {
+					released := s.releaseCompletedWorker(key, worker, result)
+
+					slog.Warn("stale task result rejected",
+						slog.String("worker_id", worker.id),
+						slog.String("execution_id", result.ExecutionId),
+						slog.String("attempt_id", result.AttemptId),
+						slog.Int64("fencing_token", result.FencingToken),
+						slog.Bool("worker_released", released),
+						slog.String("error", err.Error()),
+					)
+
+					if released {
+						continue
+					}
+
+					return
+				}
+
 				slog.Error("failed to persist task result",
 					slog.String("worker_id", worker.id),
 					slog.String("execution_id", result.ExecutionId),

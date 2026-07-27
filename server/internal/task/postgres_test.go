@@ -217,8 +217,9 @@ RESTART IDENTITY
 		got, err := repo.ScheduleNextExecution(
 			ctx,
 			ScheduleNextExecutionInput{
-				Now:     now,
-				ActorID: "scheduler-test",
+				Now:           now,
+				AckDeadlineAt: now.Add(time.Second),
+				ActorID:       "scheduler-test",
 			},
 		)
 		if err != nil {
@@ -298,7 +299,10 @@ WHERE execution_id = $1
 
 		_, err = repo.ScheduleNextExecution(
 			ctx,
-			ScheduleNextExecutionInput{Now: now},
+			ScheduleNextExecutionInput{
+				Now:           now,
+				AckDeadlineAt: now.Add(time.Second),
+			},
 		)
 		if !errors.Is(err, ErrNoPendingExecution) {
 			t.Fatalf("error = %v, want ErrNoPendingExecution", err)
@@ -355,8 +359,9 @@ WHERE execution_id = $1
 				execution, err := repo.ScheduleNextExecution(
 					ctx,
 					ScheduleNextExecutionInput{
-						Now:     now,
-						ActorID: "concurrent-scheduler",
+						Now:           now,
+						AckDeadlineAt: now.Add(time.Second),
+						ActorID:       "concurrent-scheduler",
 					},
 				)
 				results <- result{execution: execution, err: err}
@@ -446,11 +451,11 @@ WHERE entity_type = 'attempt'
 		// 让 ScheduleNextExecution 在创建新 attempt 时触发部分唯一索引冲突。
 		_, err = pool.Exec(ctx, `
 INSERT INTO execution_attempts (
-	id, execution_id, attempt_no, status
+	id, execution_id, attempt_no, status, ack_deadline_at
 ) VALUES (
-	$1, $2, 1, 'scheduled'
+	$1, $2, 1, 'scheduled', $3
 )
-`, uuid.NewString(), execution.ID)
+`, uuid.NewString(), execution.ID, now.Add(time.Second))
 		if err != nil {
 			t.Fatalf("seed active execution attempt: %v", err)
 		}
@@ -458,8 +463,9 @@ INSERT INTO execution_attempts (
 		_, err = repo.ScheduleNextExecution(
 			ctx,
 			ScheduleNextExecutionInput{
-				Now:     now,
-				ActorID: "rollback-test",
+				Now:           now,
+				AckDeadlineAt: now.Add(time.Second),
+				ActorID:       "rollback-test",
 			},
 		)
 		if err == nil {
@@ -542,8 +548,9 @@ RESTART IDENTITY
 		execution, err := repo.ScheduleNextExecution(
 			ctx,
 			ScheduleNextExecutionInput{
-				Now:     now,
-				ActorID: "scheduler-test",
+				Now:           now,
+				AckDeadlineAt: now.Add(time.Second),
+				ActorID:       "scheduler-test",
 			},
 		)
 		if err != nil {

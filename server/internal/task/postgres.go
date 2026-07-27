@@ -77,7 +77,7 @@ FOR SHARE
 	err = tx.QueryRow(ctx, `
 INSERT INTO executions (
     id, task_id, idempotency_key, 
-    trigger_type, status, scheduled_at, next_dispatch_at
+    trigger_type, status, scheduled_at, next_dispatch_at,
     task_type, task_payload, timeout_seconds, max_attempts, retry_backoff_seconds
 ) VALUES (
     $1, $2, $3,
@@ -411,4 +411,215 @@ INSERT INTO execution_events (
 	}
 
 	return nil
+}
+
+func (r *TaskRepository) RecoverExpiredAttempt(
+	ctx context.Context,
+	input RecoverExpiredAttemptInput,
+) (*RecoveryResult, error) {
+	if input.Now.IsZero() {
+		return nil, ErrInvalidTransitionInput
+	}
+
+	result := &RecoveryResult{}
+
+	var executionFrom string
+	var executionTo string
+	var attemptFrom string
+	var attemptTo string
+	var eventCount int
+
+	err := r.pool.QueryRow(ctx, `
+WITH candidate AS (
+	SELECT
+		a.id AS attempt_id,
+		a.execution_id,
+		a.attempt_no,
+		COALESCE(a.worker_id, '') AS worker_id,
+		a.status AS attempt_from_status,
+		e.status AS execution_from_status,
+		e.max_attempts,
+		e.retry_backoff_seconds
+	FROM execution_attempts AS a
+	JOIN executions AS e
+		ON e.id = a.execution_id
+	WHERE (
+		(a.status = 'scheduled' AND a.ack_deadline_at <= $1)
+		OR
+		(a.status = 'running' AND a.deadline_at <= $1)
+	)
+		AND e.status = a.status
+	ORDER BY
+		CASE
+			WHEN a.status = 'scheduled' THEN a.ack_deadline_at
+			ELSE a.deadline_at
+		END,
+		a.id
+	FOR UPDATE OF a, e SKIP LOCKED
+	LIMIT 1
+),
+decision AS (
+	SELECT
+		c.*,
+
+		CASE
+			WHEN c.attempt_from_status = 'scheduled' THEN 'rejected'
+			ELSE 'timeout'
+		END AS attempt_to_status,
+
+		c.attempt_no < c.max_attempts AS will_retry,
+
+		CASE
+			WHEN c.attempt_no < c.max_attempts THEN 'pending'
+			WHEN c.attempt_from_status = 'scheduled' THEN 'failed'
+			ELSE 'timeout'
+		END AS execution_to_status,
+
+		CASE
+			WHEN c.attempt_no < c.max_attempts
+			THEN $1 + c.retry_backoff_seconds * interval '1 second'
+			ELSE NULL
+		END AS next_dispatch_at,
+
+		CASE
+			WHEN c.attempt_from_status = 'scheduled'
+			THEN 'assignment acknowledgement deadline exceeded'
+			ELSE 'execution deadline exceeded'
+		END AS error_message
+	FROM candidate AS c
+),
+updated_attempt AS (
+	UPDATE execution_attempts AS a
+	SET
+		status = d.attempt_to_status,
+		error_message = d.error_message,
+		finished_at = $1,
+		updated_at = $1
+	FROM decision AS d
+	WHERE a.id = d.attempt_id
+	RETURNING a.id
+),
+updated_execution AS (
+	UPDATE executions AS e
+	SET
+		status = d.execution_to_status,
+		next_dispatch_at = COALESCE(
+			d.next_dispatch_at,
+			e.next_dispatch_at
+		),
+		finished_at = CASE
+			WHEN d.will_retry THEN NULL
+			ELSE $1
+		END,
+		updated_at = $1
+	FROM decision AS d
+	WHERE e.id = d.execution_id
+	RETURNING e.id
+),
+inserted_events AS (
+	INSERT INTO execution_events (
+		execution_id,
+		attempt_id,
+		entity_type,
+		event_type,
+		from_status,
+		to_status,
+		actor_type,
+		actor_id,
+		message
+	)
+	SELECT
+		d.execution_id,
+		event.attempt_id,
+		event.entity_type,
+		event.event_type,
+		event.from_status,
+		event.to_status,
+		'scheduler',
+		NULLIF($2, ''),
+		event.message
+	FROM decision AS d
+	CROSS JOIN LATERAL (
+		VALUES
+		(
+			NULL::uuid,
+			'execution'::text,
+			CASE
+				WHEN d.will_retry THEN 'execution_retry_scheduled'
+				ELSE 'execution_recovery_finished'
+			END,
+			d.execution_from_status,
+			d.execution_to_status,
+			CASE
+				WHEN d.will_retry
+				THEN 'expired attempt recovered; retry scheduled'
+				ELSE 'expired attempt recovered; retry budget exhausted'
+			END
+		),
+		(
+			d.attempt_id,
+			'attempt'::text,
+			CASE
+				WHEN d.attempt_from_status = 'scheduled'
+				THEN 'attempt_ack_timeout'
+				ELSE 'attempt_execution_timeout'
+			END,
+			d.attempt_from_status,
+			d.attempt_to_status,
+			d.error_message
+		)
+	) AS event(
+		attempt_id,
+		entity_type,
+		event_type,
+		from_status,
+		to_status,
+		message
+	)
+	RETURNING id
+)
+SELECT
+	d.execution_id,
+	d.attempt_id,
+	d.attempt_no,
+	d.worker_id,
+	d.execution_from_status,
+	d.execution_to_status,
+	d.attempt_from_status,
+	d.attempt_to_status,
+	d.next_dispatch_at,
+	(SELECT count(*)::int FROM inserted_events)
+FROM decision AS d
+JOIN updated_attempt AS ua
+  ON ua.id = d.attempt_id
+JOIN updated_execution AS ue
+  ON ue.id = d.execution_id
+	`, input.Now, input.ActorID).Scan(
+		&result.ExecutionID,
+		&result.AttemptID,
+		&result.AttemptNo,
+		&result.WorkerID,
+		&executionFrom,
+		&executionTo,
+		&attemptFrom,
+		&attemptTo,
+		&result.NextDispatchAt,
+		&eventCount,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNoRecoverableAttempt
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to recover expired attempt: %w", err)
+	}
+	if eventCount != 2 {
+		return nil, fmt.Errorf("unexpected recovery event count: got %d, want 2", eventCount)
+	}
+
+	result.PreviousExecutionStatus = Status(executionFrom)
+	result.PreviousAttemptStatus = AttemptStatus(attemptFrom)
+	result.ExecutionStatus = Status(executionTo)
+	result.AttemptStatus = AttemptStatus(attemptTo)
+
+	return result, nil
 }

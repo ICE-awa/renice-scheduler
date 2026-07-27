@@ -60,21 +60,27 @@ type fakeExecutionRepository struct {
 	scheduleErr error
 	markErr     error
 	completeErr error
+	recoverErr  error
+
+	recoverResults []*task.RecoveryResult
 
 	scheduleInputs []task.ScheduleNextExecutionInput
 	markInputs     []task.MarkExecutionRunningInput
 	completeInputs []task.CompleteExecutionInput
+	recoverInputs  []task.RecoverExpiredAttemptInput
 
 	markStarted     chan struct{}
 	markGate        <-chan struct{}
 	completeStarted chan struct{}
 	completeGate    <-chan struct{}
+	recoverStarted  chan struct{}
 }
 
 type fakeRepositorySnapshot struct {
 	scheduleInputs []task.ScheduleNextExecutionInput
 	markInputs     []task.MarkExecutionRunningInput
 	completeInputs []task.CompleteExecutionInput
+	recoverInputs  []task.RecoverExpiredAttemptInput
 }
 
 func (r *fakeExecutionRepository) CreateManualExecution(
@@ -101,6 +107,8 @@ func (r *fakeExecutionRepository) ScheduleNextExecution(
 
 	copy := *r.scheduled
 	copy.TaskPayload = append([]byte(nil), r.scheduled.TaskPayload...)
+	// 真实 repository 会返回刚刚持久化的 ACK deadline。
+	copy.Attempt.AckDeadlineAt = input.AckDeadlineAt
 	return &copy, nil
 }
 
@@ -152,6 +160,35 @@ func (r *fakeExecutionRepository) CompleteExecution(
 	return err
 }
 
+func (r *fakeExecutionRepository) RecoverExpiredAttempt(
+	_ context.Context,
+	input task.RecoverExpiredAttemptInput,
+) (*task.RecoveryResult, error) {
+	r.mu.Lock()
+	r.recoverInputs = append(r.recoverInputs, input)
+	started := r.recoverStarted
+
+	// 每调用一次就消费一个结果，模拟 repository 每次只锁定并恢复一条记录。
+	if len(r.recoverResults) > 0 {
+		result := *r.recoverResults[0]
+		r.recoverResults = r.recoverResults[1:]
+		r.mu.Unlock()
+
+		notifyTestChannel(started)
+		return &result, nil
+	}
+
+	err := r.recoverErr
+	r.mu.Unlock()
+
+	notifyTestChannel(started)
+	if err != nil {
+		return nil, err
+	}
+
+	return nil, task.ErrNoRecoverableAttempt
+}
+
 func (r *fakeExecutionRepository) snapshot() fakeRepositorySnapshot {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -168,6 +205,10 @@ func (r *fakeExecutionRepository) snapshot() fakeRepositorySnapshot {
 		completeInputs: append(
 			[]task.CompleteExecutionInput(nil),
 			r.completeInputs...,
+		),
+		recoverInputs: append(
+			[]task.RecoverExpiredAttemptInput(nil),
+			r.recoverInputs...,
 		),
 	}
 }
