@@ -50,10 +50,10 @@ type ExecutionRepository interface {
 		input MarkExecutionRunningInput,
 	) error
 
-	CompleteExecution(
+	FinalizeExecutionAttempt(
 		ctx context.Context,
-		input CompleteExecutionInput,
-	) error
+		input FinalizeExecutionAttemptInput,
+	) (*FinalizeExecutionAttemptResult, error)
 
 	RecoverExpiredAttempt(
 		ctx context.Context,
@@ -98,7 +98,7 @@ type MarkExecutionRunningInput struct {
 	ActorID      string
 }
 
-type CompleteExecutionInput struct {
+type FinalizeExecutionAttemptInput struct {
 	ExecutionID  string
 	AttemptID    string
 	FencingToken int64
@@ -107,6 +107,16 @@ type CompleteExecutionInput struct {
 	ErrorMessage string
 	FinishedAt   time.Time
 	WorkerID     string
+}
+
+type FinalizeExecutionAttemptResult struct {
+	ExecutionID     string
+	AttemptID       string
+	AttemptNo       int
+	AttemptStatus   AttemptStatus
+	ExecutionStatus Status
+	WillRetry       bool
+	NextDispatchAt  *time.Time
 }
 
 type RecoverExpiredAttemptInput struct {

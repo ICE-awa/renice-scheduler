@@ -97,7 +97,7 @@ func TestStaleTaskResultReleasesMatchingWorker(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			repo := &fakeExecutionRepository{
 				scheduled:   newTestScheduledExecution("stale-result", 1001),
-				completeErr: testCase.err,
+				finalizeErr: testCase.err,
 			}
 			h := newSchedulerTestHarnessWithRepository(t, time.Second, repo)
 
@@ -126,8 +126,8 @@ func TestStaleTaskResultReleasesMatchingWorker(t *testing.T) {
 			waitForWorkerState(t, h, workerv1.WorkerState_WORKER_STATE_IDLE)
 
 			got := repo.snapshot()
-			if len(got.completeInputs) != 1 {
-				t.Fatalf("CompleteExecution() calls = %d, want 1", len(got.completeInputs))
+			if len(got.finalizeInputs) != 1 {
+				t.Fatalf("FinalizeExecutionAttempt() calls = %d, want 1", len(got.finalizeInputs))
 			}
 
 			worker := snapshotWorker(h.scheduler, h.worker)

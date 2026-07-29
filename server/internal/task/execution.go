@@ -51,9 +51,28 @@ func (execution *Execution) Transition(to Status) error {
 	}
 
 	if _, allowed := allowedNext[to]; !allowed {
-		return fmt.Errorf("cannot transition terminal status %q to %q", execution.Status, to)
+		return fmt.Errorf("cannot transition status %q to %q", execution.Status, to)
 	}
 
 	execution.Status = to
 	return nil
+}
+
+func shouldRetryWorkerResult(
+	status Status,
+	attemptNo int,
+	maxAttempts int,
+) bool {
+	if attemptNo <= 0 ||
+		maxAttempts <= 0 ||
+		attemptNo >= maxAttempts {
+		return false
+	}
+
+	switch status {
+	case StatusFailed, StatusTimeout:
+		return true
+	default:
+		return false
+	}
 }

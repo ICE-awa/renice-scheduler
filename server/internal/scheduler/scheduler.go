@@ -583,17 +583,17 @@ func resultStatusToExecutionStatus(
 	}
 }
 
-func (s *Scheduler) completeExecutionFromResult(
+func (s *Scheduler) finalizeExecutionAttemptFromResult(
 	worker *workerConn,
 	result *workerv1.TaskResult,
-) error {
+) (*task.FinalizeExecutionAttemptResult, error) {
 	if s.taskRepo == nil {
-		return ErrTaskRepositoryUnavailable
+		return nil, ErrTaskRepositoryUnavailable
 	}
 
 	status, err := resultStatusToExecutionStatus(result.Status)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	parentCtx := worker.ctx
@@ -604,9 +604,9 @@ func (s *Scheduler) completeExecutionFromResult(
 	ctx, cancel := context.WithTimeout(parentCtx, defaultResultPersistTimeout)
 	defer cancel()
 
-	return s.taskRepo.CompleteExecution(
+	return s.taskRepo.FinalizeExecutionAttempt(
 		ctx,
-		task.CompleteExecutionInput{
+		task.FinalizeExecutionAttemptInput{
 			ExecutionID:  result.ExecutionId,
 			AttemptID:    result.AttemptId,
 			FencingToken: result.FencingToken,
@@ -1076,7 +1076,8 @@ func (s *Scheduler) handleWorkerStream(
 				return
 			}
 
-			if err := s.completeExecutionFromResult(worker, result); err != nil {
+			finalization, err := s.finalizeExecutionAttemptFromResult(worker, result)
+			if err != nil {
 				if errors.Is(err, task.ErrAttemptStateConflict) ||
 					errors.Is(err, task.ErrExecutionStateConflict) {
 					released := s.releaseCompletedWorker(key, worker, result)
@@ -1108,6 +1109,16 @@ func (s *Scheduler) handleWorkerStream(
 				s.removeWorker(key, worker)
 				return
 			}
+			if finalization == nil {
+				slog.Error("repository returned nil task finalization",
+					slog.String("worker_id", worker.id),
+					slog.String("execution_id", result.ExecutionId),
+					slog.String("attempt_id", result.AttemptId),
+				)
+
+				s.removeWorker(key, worker)
+				return
+			}
 
 			if !s.releaseCompletedWorker(key, worker, result) {
 				slog.Warn("task result persisted after worker was replaced or disconnected",
@@ -1123,7 +1134,11 @@ func (s *Scheduler) handleWorkerStream(
 				slog.String("execution_id", result.ExecutionId),
 				slog.String("attempt_id", result.AttemptId),
 				slog.Int64("fencing_token", result.FencingToken),
-				slog.String("status", result.Status.String()),
+				slog.String("reported_status", result.Status.String()),
+				slog.String("attempt_status", string(finalization.AttemptStatus)),
+				slog.String("execution_status", string(finalization.ExecutionStatus)),
+				slog.Bool("will_retry", finalization.WillRetry),
+				slog.Any("next_dispatch_at", finalization.NextDispatchAt),
 			)
 		}
 	}

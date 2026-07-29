@@ -109,3 +109,88 @@ func TestExecutionTrasition(t *testing.T) {
 
 	}
 }
+
+func TestShouldRetryWorkerResult(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name        string
+		status      Status
+		attemptNo   int
+		maxAttempts int
+		want        bool
+	}{
+		{
+			name:        "failed result with retry budget",
+			status:      StatusFailed,
+			attemptNo:   1,
+			maxAttempts: 3,
+			want:        true,
+		},
+		{
+			name:        "timeout result with retry budget",
+			status:      StatusTimeout,
+			attemptNo:   2,
+			maxAttempts: 3,
+			want:        true,
+		},
+		{
+			name:        "failed result exhausts retry budget",
+			status:      StatusFailed,
+			attemptNo:   3,
+			maxAttempts: 3,
+		},
+		{
+			name:        "timeout result exceeds retry budget",
+			status:      StatusTimeout,
+			attemptNo:   4,
+			maxAttempts: 3,
+		},
+		{
+			name:        "successful result is terminal",
+			status:      StatusSuccess,
+			attemptNo:   1,
+			maxAttempts: 3,
+		},
+		{
+			name:        "cancelled result is terminal",
+			status:      StatusCancelled,
+			attemptNo:   1,
+			maxAttempts: 3,
+		},
+		{
+			name:        "zero attempt number is invalid",
+			status:      StatusFailed,
+			attemptNo:   0,
+			maxAttempts: 3,
+		},
+		{
+			name:        "zero max attempts is invalid",
+			status:      StatusFailed,
+			attemptNo:   1,
+			maxAttempts: 0,
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := shouldRetryWorkerResult(
+				testCase.status,
+				testCase.attemptNo,
+				testCase.maxAttempts,
+			)
+			if got != testCase.want {
+				t.Fatalf(
+					"shouldRetryWorkerResult(%q, %d, %d) = %t, want %t",
+					testCase.status,
+					testCase.attemptNo,
+					testCase.maxAttempts,
+					got,
+					testCase.want,
+				)
+			}
+		})
+	}
+}

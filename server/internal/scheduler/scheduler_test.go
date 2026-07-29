@@ -59,27 +59,29 @@ type fakeExecutionRepository struct {
 	scheduled   *task.ScheduledExecution
 	scheduleErr error
 	markErr     error
-	completeErr error
+	finalizeErr error
 	recoverErr  error
 
-	recoverResults []*task.RecoveryResult
+	finalizeResult    *task.FinalizeExecutionAttemptResult
+	returnNilFinalize bool
+	recoverResults    []*task.RecoveryResult
 
 	scheduleInputs []task.ScheduleNextExecutionInput
 	markInputs     []task.MarkExecutionRunningInput
-	completeInputs []task.CompleteExecutionInput
+	finalizeInputs []task.FinalizeExecutionAttemptInput
 	recoverInputs  []task.RecoverExpiredAttemptInput
 
 	markStarted     chan struct{}
 	markGate        <-chan struct{}
-	completeStarted chan struct{}
-	completeGate    <-chan struct{}
+	finalizeStarted chan struct{}
+	finalizeGate    <-chan struct{}
 	recoverStarted  chan struct{}
 }
 
 type fakeRepositorySnapshot struct {
 	scheduleInputs []task.ScheduleNextExecutionInput
 	markInputs     []task.MarkExecutionRunningInput
-	completeInputs []task.CompleteExecutionInput
+	finalizeInputs []task.FinalizeExecutionAttemptInput
 	recoverInputs  []task.RecoverExpiredAttemptInput
 }
 
@@ -136,15 +138,17 @@ func (r *fakeExecutionRepository) MarkExecutionRunning(
 	return err
 }
 
-func (r *fakeExecutionRepository) CompleteExecution(
+func (r *fakeExecutionRepository) FinalizeExecutionAttempt(
 	ctx context.Context,
-	input task.CompleteExecutionInput,
-) error {
+	input task.FinalizeExecutionAttemptInput,
+) (*task.FinalizeExecutionAttemptResult, error) {
 	r.mu.Lock()
-	r.completeInputs = append(r.completeInputs, input)
-	err := r.completeErr
-	started := r.completeStarted
-	gate := r.completeGate
+	r.finalizeInputs = append(r.finalizeInputs, input)
+	err := r.finalizeErr
+	started := r.finalizeStarted
+	gate := r.finalizeGate
+	configuredResult := r.finalizeResult
+	returnNil := r.returnNilFinalize
 	r.mu.Unlock()
 
 	notifyTestChannel(started)
@@ -153,11 +157,43 @@ func (r *fakeExecutionRepository) CompleteExecution(
 		select {
 		case <-gate:
 		case <-ctx.Done():
-			return ctx.Err()
+			return nil, ctx.Err()
 		}
 	}
 
-	return err
+	if err != nil {
+		return nil, err
+	}
+	if returnNil {
+		return nil, nil
+	}
+	if configuredResult != nil {
+		result := *configuredResult
+		return &result, nil
+	}
+
+	return &task.FinalizeExecutionAttemptResult{
+		ExecutionID:     input.ExecutionID,
+		AttemptID:       input.AttemptID,
+		AttemptNo:       1,
+		AttemptStatus:   fakeAttemptStatus(input.Status),
+		ExecutionStatus: input.Status,
+	}, nil
+}
+
+func fakeAttemptStatus(status task.Status) task.AttemptStatus {
+	switch status {
+	case task.StatusSuccess:
+		return task.AttemptStatusSuccess
+	case task.StatusFailed:
+		return task.AttemptStatusFailed
+	case task.StatusTimeout:
+		return task.AttemptStatusTimeout
+	case task.StatusCancelled:
+		return task.AttemptStatusCancelled
+	default:
+		return ""
+	}
 }
 
 func (r *fakeExecutionRepository) RecoverExpiredAttempt(
@@ -202,9 +238,9 @@ func (r *fakeExecutionRepository) snapshot() fakeRepositorySnapshot {
 			[]task.MarkExecutionRunningInput(nil),
 			r.markInputs...,
 		),
-		completeInputs: append(
-			[]task.CompleteExecutionInput(nil),
-			r.completeInputs...,
+		finalizeInputs: append(
+			[]task.FinalizeExecutionAttemptInput(nil),
+			r.finalizeInputs...,
 		),
 		recoverInputs: append(
 			[]task.RecoverExpiredAttemptInput(nil),
@@ -955,7 +991,7 @@ func TestTaskResultWaitsUntilAcceptedAckIsPersisted(t *testing.T) {
 		scheduled:       execution,
 		markStarted:     make(chan struct{}, 1),
 		markGate:        markGate,
-		completeStarted: make(chan struct{}, 1),
+		finalizeStarted: make(chan struct{}, 1),
 	}
 	h := newSchedulerTestHarnessWithRepository(t, time.Second, repo)
 
@@ -970,7 +1006,7 @@ func TestTaskResultWaitsUntilAcceptedAckIsPersisted(t *testing.T) {
 	waitForTestSignal(t, repo.markStarted, "MarkExecutionRunning call")
 
 	// Result 已进入 stream 缓冲区，但 ACK 处理仍被 markGate 阻塞。
-	// handleWorkerStream 不得在这时调用 CompleteExecution。
+	// handleWorkerStream 不得在这时调用 FinalizeExecutionAttempt。
 	sendTaskResult(
 		h,
 		sent,
@@ -978,25 +1014,25 @@ func TestTaskResultWaitsUntilAcceptedAckIsPersisted(t *testing.T) {
 		[]byte("queued result"),
 		"",
 	)
-	if got := repo.snapshot(); len(got.completeInputs) != 0 {
-		t.Fatalf("CompleteExecution() calls = %d before running persisted, want 0", len(got.completeInputs))
+	if got := repo.snapshot(); len(got.finalizeInputs) != 0 {
+		t.Fatalf("FinalizeExecutionAttempt() calls = %d before running persisted, want 0", len(got.finalizeInputs))
 	}
 
 	close(markGate)
 	if err := waitDispatchResult(t, resultCh); err != nil {
 		t.Fatalf("DispatchNextExecution() error = %v, want nil", err)
 	}
-	waitForTestSignal(t, repo.completeStarted, "CompleteExecution call")
+	waitForTestSignal(t, repo.finalizeStarted, "FinalizeExecutionAttempt call")
 	waitForWorkerState(t, h, workerv1.WorkerState_WORKER_STATE_IDLE)
 }
 
 func TestTaskResultPersistsBeforeWorkerReturnsIdle(t *testing.T) {
 	execution := newTestScheduledExecution("result-success", 701)
-	completeGate := make(chan struct{})
+	finalizeGate := make(chan struct{})
 	repo := &fakeExecutionRepository{
 		scheduled:       execution,
-		completeStarted: make(chan struct{}, 1),
-		completeGate:    completeGate,
+		finalizeStarted: make(chan struct{}, 1),
+		finalizeGate:    finalizeGate,
 	}
 	h := newSchedulerTestHarnessWithRepository(t, time.Second, repo)
 
@@ -1019,7 +1055,7 @@ func TestTaskResultPersistsBeforeWorkerReturnsIdle(t *testing.T) {
 		[]byte(`{"result":"ok"}`),
 		"",
 	)
-	waitForTestSignal(t, repo.completeStarted, "CompleteExecution call")
+	waitForTestSignal(t, repo.finalizeStarted, "FinalizeExecutionAttempt call")
 
 	gotWorker := snapshotWorker(h.scheduler, h.worker)
 	if gotWorker.state != workerv1.WorkerState_WORKER_STATE_BUSY {
@@ -1032,26 +1068,26 @@ func TestTaskResultPersistsBeforeWorkerReturnsIdle(t *testing.T) {
 	}
 
 	gotRepo := repo.snapshot()
-	if len(gotRepo.completeInputs) != 1 {
-		t.Fatalf("CompleteExecution() calls = %d, want 1", len(gotRepo.completeInputs))
+	if len(gotRepo.finalizeInputs) != 1 {
+		t.Fatalf("FinalizeExecutionAttempt() calls = %d, want 1", len(gotRepo.finalizeInputs))
 	}
-	completeInput := gotRepo.completeInputs[0]
-	if completeInput.ExecutionID != execution.ID ||
-		completeInput.AttemptID != execution.Attempt.ID ||
-		completeInput.FencingToken != execution.Attempt.FencingToken {
-		t.Fatalf("unexpected CompleteExecution input: %+v", completeInput)
+	finalizeInput := gotRepo.finalizeInputs[0]
+	if finalizeInput.ExecutionID != execution.ID ||
+		finalizeInput.AttemptID != execution.Attempt.ID ||
+		finalizeInput.FencingToken != execution.Attempt.FencingToken {
+		t.Fatalf("unexpected FinalizeExecutionAttempt input: %+v", finalizeInput)
 	}
-	if completeInput.Status != task.StatusSuccess {
-		t.Fatalf("CompleteExecution Status = %q, want success", completeInput.Status)
+	if finalizeInput.Status != task.StatusSuccess {
+		t.Fatalf("FinalizeExecutionAttempt Status = %q, want success", finalizeInput.Status)
 	}
-	if completeInput.WorkerID != "worker-test" {
-		t.Fatalf("CompleteExecution WorkerID = %q, want worker-test", completeInput.WorkerID)
+	if finalizeInput.WorkerID != "worker-test" {
+		t.Fatalf("FinalizeExecutionAttempt WorkerID = %q, want worker-test", finalizeInput.WorkerID)
 	}
-	if completeInput.FinishedAt.IsZero() {
-		t.Fatal("CompleteExecution FinishedAt is zero")
+	if finalizeInput.FinishedAt.IsZero() {
+		t.Fatal("FinalizeExecutionAttempt FinishedAt is zero")
 	}
 
-	close(completeGate)
+	close(finalizeGate)
 	waitForWorkerState(t, h, workerv1.WorkerState_WORKER_STATE_IDLE)
 
 	gotWorker = snapshotWorker(h.scheduler, h.worker)
@@ -1062,6 +1098,100 @@ func TestTaskResultPersistsBeforeWorkerReturnsIdle(t *testing.T) {
 		t.Fatalf("worker was not fully released after result persistence: %+v", gotWorker)
 	}
 	assertChannelOpen(t, h.worker.done)
+}
+
+func TestRetryableTaskResultStillReleasesWorker(t *testing.T) {
+	execution := newTestScheduledExecution("result-retry", 751)
+	nextDispatchAt := time.Now().UTC().Add(9 * time.Second)
+	repo := &fakeExecutionRepository{
+		scheduled: execution,
+		finalizeResult: &task.FinalizeExecutionAttemptResult{
+			ExecutionID:     execution.ID,
+			AttemptID:       execution.Attempt.ID,
+			AttemptNo:       execution.Attempt.Number,
+			AttemptStatus:   task.AttemptStatusFailed,
+			ExecutionStatus: task.StatusPending,
+			WillRetry:       true,
+			NextDispatchAt:  &nextDispatchAt,
+		},
+	}
+	h := newSchedulerTestHarnessWithRepository(t, time.Second, repo)
+
+	resultCh := startDispatchNextExecution(context.Background(), h)
+	sent := waitSentAssignment(t, h)
+	sendAssignmentAck(
+		h,
+		sent,
+		workerv1.AssignmentAckStatus_ASSIGNMENT_ACK_STATUS_ACCEPTED,
+		"",
+	)
+	if err := waitDispatchResult(t, resultCh); err != nil {
+		t.Fatalf("DispatchNextExecution() error = %v, want nil", err)
+	}
+
+	sendTaskResult(
+		h,
+		sent,
+		workerv1.TaskResultStatus_TASK_RESULT_STATUS_FAILED,
+		nil,
+		"executor failed",
+	)
+	waitForWorkerState(t, h, workerv1.WorkerState_WORKER_STATE_IDLE)
+
+	gotRepo := repo.snapshot()
+	if len(gotRepo.finalizeInputs) != 1 {
+		t.Fatalf("FinalizeExecutionAttempt() calls = %d, want 1", len(gotRepo.finalizeInputs))
+	}
+	if gotRepo.finalizeInputs[0].Status != task.StatusFailed {
+		t.Fatalf(
+			"FinalizeExecutionAttempt Status = %q, want failed",
+			gotRepo.finalizeInputs[0].Status,
+		)
+	}
+
+	gotWorker := snapshotWorker(h.scheduler, h.worker)
+	if gotWorker.executionID != "" ||
+		gotWorker.attemptID != "" ||
+		gotWorker.fencingToken != 0 ||
+		gotWorker.hasPendingAck {
+		t.Fatalf("worker was not fully released for retry: %+v", gotWorker)
+	}
+	assertChannelOpen(t, h.worker.done)
+}
+
+func TestNilTaskFinalizationRemovesWorker(t *testing.T) {
+	repo := &fakeExecutionRepository{
+		scheduled:         newTestScheduledExecution("nil-finalization", 761),
+		returnNilFinalize: true,
+	}
+	h := newSchedulerTestHarnessWithRepository(t, time.Second, repo)
+
+	resultCh := startDispatchNextExecution(context.Background(), h)
+	sent := waitSentAssignment(t, h)
+	sendAssignmentAck(
+		h,
+		sent,
+		workerv1.AssignmentAckStatus_ASSIGNMENT_ACK_STATUS_ACCEPTED,
+		"",
+	)
+	if err := waitDispatchResult(t, resultCh); err != nil {
+		t.Fatalf("DispatchNextExecution() error = %v, want nil", err)
+	}
+
+	sendTaskResult(
+		h,
+		sent,
+		workerv1.TaskResultStatus_TASK_RESULT_STATUS_COMPLETED,
+		[]byte("result"),
+		"",
+	)
+	waitForWorkerRemoval(t, h)
+
+	gotRepo := repo.snapshot()
+	if len(gotRepo.finalizeInputs) != 1 {
+		t.Fatalf("FinalizeExecutionAttempt() calls = %d, want 1", len(gotRepo.finalizeInputs))
+	}
+	assertChannelClosed(t, h.worker.done)
 }
 
 func TestDispatchNextExecutionMarkFailureClosesWorker(t *testing.T) {
@@ -1086,7 +1216,7 @@ func TestDispatchNextExecutionMarkFailureClosesWorker(t *testing.T) {
 	waitForTestSignal(t, repo.markStarted, "MarkExecutionRunning call")
 
 	// Result 已经排在 ACK 后面，但 running 状态仍未成功持久化。
-	// 即使 MarkExecutionRunning 最终失败，这个 Result 也不能进入 CompleteExecution。
+	// 即使 MarkExecutionRunning 最终失败，这个 Result 也不能进入 FinalizeExecutionAttempt。
 	sendTaskResult(
 		h,
 		sent,
@@ -1114,8 +1244,8 @@ func TestDispatchNextExecutionMarkFailureClosesWorker(t *testing.T) {
 	if len(gotRepo.markInputs) != 1 {
 		t.Fatalf("MarkExecutionRunning() calls = %d, want 1", len(gotRepo.markInputs))
 	}
-	if len(gotRepo.completeInputs) != 0 {
-		t.Fatalf("CompleteExecution() calls = %d, want 0", len(gotRepo.completeInputs))
+	if len(gotRepo.finalizeInputs) != 0 {
+		t.Fatalf("FinalizeExecutionAttempt() calls = %d, want 0", len(gotRepo.finalizeInputs))
 	}
 	assertChannelClosed(t, h.worker.done)
 }
@@ -1149,10 +1279,10 @@ func TestReplacingWorkerWakesPendingDispatch(t *testing.T) {
 }
 
 func TestTaskResultPersistenceFailureRemovesWorker(t *testing.T) {
-	completeErr := errors.New("database unavailable while completing")
+	finalizeErr := errors.New("database unavailable while finalizing")
 	repo := &fakeExecutionRepository{
 		scheduled:   newTestScheduledExecution("complete-failure", 901),
-		completeErr: completeErr,
+		finalizeErr: finalizeErr,
 	}
 	h := newSchedulerTestHarnessWithRepository(t, time.Second, repo)
 
@@ -1178,13 +1308,13 @@ func TestTaskResultPersistenceFailureRemovesWorker(t *testing.T) {
 	waitForWorkerRemoval(t, h)
 
 	gotRepo := repo.snapshot()
-	if len(gotRepo.completeInputs) != 1 {
-		t.Fatalf("CompleteExecution() calls = %d, want 1", len(gotRepo.completeInputs))
+	if len(gotRepo.finalizeInputs) != 1 {
+		t.Fatalf("FinalizeExecutionAttempt() calls = %d, want 1", len(gotRepo.finalizeInputs))
 	}
-	if gotRepo.completeInputs[0].Status != task.StatusFailed {
+	if gotRepo.finalizeInputs[0].Status != task.StatusFailed {
 		t.Fatalf(
-			"CompleteExecution Status = %q, want failed",
-			gotRepo.completeInputs[0].Status,
+			"FinalizeExecutionAttempt Status = %q, want failed",
+			gotRepo.finalizeInputs[0].Status,
 		)
 	}
 	assertChannelClosed(t, h.worker.done)

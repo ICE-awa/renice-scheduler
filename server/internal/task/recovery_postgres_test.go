@@ -317,7 +317,7 @@ WHERE id = $1
 			t.Fatalf("ScheduleNextExecution() retry error = %v", err)
 		}
 
-		err = repo.CompleteExecution(ctx, CompleteExecutionInput{
+		_, err = repo.FinalizeExecutionAttempt(ctx, FinalizeExecutionAttemptInput{
 			ExecutionID:  fixture.execution.ID,
 			AttemptID:    fixture.execution.Attempt.ID,
 			FencingToken: fixture.execution.Attempt.FencingToken,
@@ -327,7 +327,7 @@ WHERE id = $1
 			WorkerID:     fixture.workerID,
 		})
 		if !errors.Is(err, ErrAttemptStateConflict) {
-			t.Fatalf("late CompleteExecution() error = %v, want ErrAttemptStateConflict", err)
+			t.Fatalf("late FinalizeExecutionAttempt() error = %v, want ErrAttemptStateConflict", err)
 		}
 
 		var executionStatus string

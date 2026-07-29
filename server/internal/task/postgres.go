@@ -326,91 +326,232 @@ INSERT INTO execution_events (
 	return nil
 }
 
-func (r *TaskRepository) CompleteExecution(
+func (r *TaskRepository) FinalizeExecutionAttempt(
 	ctx context.Context,
-	input CompleteExecutionInput,
-) error {
+	input FinalizeExecutionAttemptInput,
+) (*FinalizeExecutionAttemptResult, error) {
 	if input.ExecutionID == "" ||
 		input.AttemptID == "" ||
 		input.FencingToken <= 0 ||
 		input.WorkerID == "" ||
 		input.FinishedAt.IsZero() {
-		return ErrInvalidTransitionInput
+		return nil, ErrInvalidTransitionInput
 	}
 
-	attemptStatus, err := terminalAttemptStatus(input.Status)
+	attemptTo, err := terminalAttemptStatus(input.Status)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
-		return fmt.Errorf("failed to begin transaction: %w", err)
+		return nil, fmt.Errorf("failed to begin transaction: %w", err)
 	}
 	defer tx.Rollback(ctx)
+
+	var (
+		attemptNo          int
+		attemptFrom        string
+		executionFrom      string
+		maxAttempts        int
+		retryBackoffSecond int
+	)
+
+	err = tx.QueryRow(ctx, `
+SELECT
+	a.attempt_no,
+	a.status,
+	e.status,
+	e.max_attempts,
+	e.retry_backoff_seconds
+FROM execution_attempts AS a
+JOIN executions AS e
+	ON e.id = a.execution_id
+WHERE a.id = $2
+  AND a.execution_id = $1
+  AND a.fencing_token = $3
+  AND a.worker_id = $4
+FOR UPDATE OF a, e
+	`,
+		input.ExecutionID,
+		input.AttemptID,
+		input.FencingToken,
+		input.WorkerID,
+	).Scan(
+		&attemptNo,
+		&attemptFrom,
+		&executionFrom,
+		&maxAttempts,
+		&retryBackoffSecond,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrAttemptStateConflict
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to lock execution completion state: %w", err)
+	}
+
+	if AttemptStatus(attemptFrom) != AttemptStatusRunning {
+		return nil, ErrAttemptStateConflict
+	}
+	if Status(executionFrom) != StatusRunning {
+		return nil, ErrExecutionStateConflict
+	}
+
+	willRetry := shouldRetryWorkerResult(
+		input.Status,
+		attemptNo,
+		maxAttempts,
+	)
+
+	executionTo := input.Status
+
+	var nextDispatchAt *time.Time
+
+	executionEventType := "execution_finished"
+	executionEventMessage := "worker reported a terminal execution result"
+
+	if willRetry {
+		executionTo = StatusPending
+
+		next := input.FinishedAt.Add(
+			time.Duration(retryBackoffSecond) * time.Second,
+		)
+		nextDispatchAt = &next
+
+		executionEventType = "execution_retry_scheduled"
+		executionEventMessage =
+			"worker reported retryable result; retry scheduled"
+	} else if input.Status == StatusFailed ||
+		input.Status == StatusTimeout {
+		executionEventMessage =
+			"worker reported retryable result; retry budget exhausted"
+	}
 
 	tag, err := tx.Exec(ctx, `
 UPDATE execution_attempts
 SET
-    status = $5,
-    output = $6,
+	status = $5,
+	output = $6,
 	error_message = NULLIF($7, ''),
 	finished_at = $8,
 	updated_at = $8
 WHERE id = $2
   AND execution_id = $1
-	AND fencing_token = $3
-	AND worker_id = $4
-	AND status = 'running'
-	`, input.ExecutionID, input.AttemptID, input.FencingToken,
-		input.WorkerID, string(attemptStatus), input.Output,
-		input.ErrorMessage, input.FinishedAt)
+  AND fencing_token = $3
+  AND worker_id = $4
+  AND status = 'running'
+	`,
+		input.ExecutionID,
+		input.AttemptID,
+		input.FencingToken,
+		input.WorkerID,
+		string(attemptTo),
+		input.Output,
+		input.ErrorMessage,
+		input.FinishedAt,
+	)
 	if err != nil {
-		return fmt.Errorf("failed to complete execution attempt: %w", err)
+		return nil, fmt.Errorf("failed to complete execution attempt: %w", err)
 	}
 	if tag.RowsAffected() != 1 {
-		return ErrAttemptStateConflict
+		return nil, ErrAttemptStateConflict
 	}
 
 	tag, err = tx.Exec(ctx, `
 UPDATE executions
 SET
-    status = $2,
-    finished_at = $3,
-    updated_at = $3
+	status = $2,
+	next_dispatch_at = COALESCE($3::timestamptz, next_dispatch_at),
+	finished_at = CASE
+		WHEN $4::boolean THEN NULL::timestamptz
+		ELSE $5::timestamptz
+	END,
+	updated_at = $5::timestamptz
 WHERE id = $1
   AND status = 'running'
-	`, input.ExecutionID, string(input.Status), input.FinishedAt)
+	`,
+		input.ExecutionID,
+		string(executionTo),
+		nextDispatchAt,
+		willRetry,
+		input.FinishedAt,
+	)
 	if err != nil {
-		return fmt.Errorf("failed to complete execution: %w", err)
+		return nil, fmt.Errorf("failed to advance execution after result: %w", err)
 	}
 	if tag.RowsAffected() != 1 {
-		return ErrExecutionStateConflict
+		return nil, ErrExecutionStateConflict
 	}
 
-	_, err = tx.Exec(ctx, `
+	tag, err = tx.Exec(ctx, `
 INSERT INTO execution_events (
-	execution_id, attempt_id, entity_type, event_type,
-    from_status, to_status, actor_type, actor_id, message
+	execution_id,
+	attempt_id,
+	entity_type,
+	event_type,
+	from_status,
+	to_status,
+	actor_type,
+	actor_id,
+	message
 ) VALUES
 (
-	$1, NULL, 'execution', 'execution_finished',
-	'running', $3, 'worker', NULLIF($5, ''), 'worker reported a terminal execution result'
+	$1,
+	NULL,
+	'execution',
+	$3,
+	$4,
+	$5,
+	'worker',
+	NULLIF($6, ''),
+	$7
 ),
 (
-	$1, $2, 'attempt', 'attempt_finished',
-	'running', $4, 'worker', NULLIF($5, ''), 'worker reported a terminal attempt result'
+	$1,
+	$2,
+	'attempt',
+	'attempt_finished',
+	$8,
+	$9,
+	'worker',
+	NULLIF($6, ''),
+	'worker reported a terminal attempt result'
 )
-	`, input.ExecutionID, input.AttemptID, string(input.Status), string(attemptStatus), input.WorkerID)
+	`,
+		input.ExecutionID,
+		input.AttemptID,
+		executionEventType,
+		executionFrom,
+		string(executionTo),
+		input.WorkerID,
+		executionEventMessage,
+		attemptFrom,
+		string(attemptTo),
+	)
 	if err != nil {
-		return fmt.Errorf("failed to insert completion events: %w", err)
+		return nil, fmt.Errorf("failed to insert completion events: %w", err)
+	}
+	if tag.RowsAffected() != 2 {
+		return nil, fmt.Errorf(
+			"unexpected completion event count: got %d, want 2",
+			tag.RowsAffected(),
+		)
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("failed to commit transaction: %w", err)
+		return nil, fmt.Errorf("failed to commit completion transaction: %w", err)
 	}
 
-	return nil
+	return &FinalizeExecutionAttemptResult{
+		ExecutionID:     input.ExecutionID,
+		AttemptID:       input.AttemptID,
+		AttemptNo:       attemptNo,
+		AttemptStatus:   attemptTo,
+		ExecutionStatus: executionTo,
+		WillRetry:       willRetry,
+		NextDispatchAt:  nextDispatchAt,
+	}, nil
 }
 
 func (r *TaskRepository) RecoverExpiredAttempt(

@@ -721,18 +721,6 @@ WHERE execution_id = $1
 			output:        []byte(`{"result":"ok"}`),
 		},
 		{
-			name:          "failed",
-			status:        StatusFailed,
-			attemptStatus: AttemptStatusFailed,
-			errorMessage:  "executor failed",
-		},
-		{
-			name:          "timeout",
-			status:        StatusTimeout,
-			attemptStatus: AttemptStatusTimeout,
-			errorMessage:  "context deadline exceeded",
-		},
-		{
 			name:          "cancelled",
 			status:        StatusCancelled,
 			attemptStatus: AttemptStatusCancelled,
@@ -754,7 +742,7 @@ WHERE execution_id = $1
 			)
 			finishedAt := now.Add(2 * time.Second)
 
-			input := CompleteExecutionInput{
+			input := FinalizeExecutionAttemptInput{
 				ExecutionID:  execution.ID,
 				AttemptID:    execution.Attempt.ID,
 				FencingToken: execution.Attempt.FencingToken,
@@ -765,8 +753,21 @@ WHERE execution_id = $1
 				WorkerID:     runningInput.WorkerID,
 			}
 
-			if err := repo.CompleteExecution(ctx, input); err != nil {
-				t.Fatalf("CompleteExecution() error = %v", err)
+			result, err := repo.FinalizeExecutionAttempt(ctx, input)
+			if err != nil {
+				t.Fatalf("FinalizeExecutionAttempt() error = %v", err)
+			}
+			if result == nil {
+				t.Fatal("FinalizeExecutionAttempt() result is nil")
+			}
+			if result.ExecutionID != execution.ID ||
+				result.AttemptID != execution.Attempt.ID ||
+				result.AttemptNo != execution.Attempt.Number ||
+				result.AttemptStatus != testCase.attemptStatus ||
+				result.ExecutionStatus != testCase.status ||
+				result.WillRetry ||
+				result.NextDispatchAt != nil {
+				t.Fatalf("unexpected finalization result: %+v", result)
 			}
 
 			var executionStatus string
@@ -849,6 +850,266 @@ WHERE execution_id = $1
 		})
 	}
 
+	retryCases := []struct {
+		name          string
+		status        Status
+		attemptStatus AttemptStatus
+		errorMessage  string
+	}{
+		{
+			name:          "failed",
+			status:        StatusFailed,
+			attemptStatus: AttemptStatusFailed,
+			errorMessage:  "executor failed",
+		},
+		{
+			name:          "timeout",
+			status:        StatusTimeout,
+			attemptStatus: AttemptStatusTimeout,
+			errorMessage:  "context deadline exceeded",
+		},
+	}
+
+	for _, testCase := range retryCases {
+		t.Run("schedules retry after "+testCase.name, func(t *testing.T) {
+			reset(t)
+
+			now := time.Now().UTC().Truncate(time.Microsecond)
+			execution := scheduleExecution(t, now)
+			runningInput := markRunning(
+				t,
+				execution,
+				"worker-retry-"+testCase.name,
+				now,
+			)
+			finishedAt := now.Add(2 * time.Second)
+			wantNextDispatchAt := finishedAt.Add(9 * time.Second)
+
+			result, err := repo.FinalizeExecutionAttempt(
+				ctx,
+				FinalizeExecutionAttemptInput{
+					ExecutionID:  execution.ID,
+					AttemptID:    execution.Attempt.ID,
+					FencingToken: execution.Attempt.FencingToken,
+					Status:       testCase.status,
+					ErrorMessage: testCase.errorMessage,
+					FinishedAt:   finishedAt,
+					WorkerID:     runningInput.WorkerID,
+				},
+			)
+			if err != nil {
+				t.Fatalf("FinalizeExecutionAttempt() error = %v", err)
+			}
+			if result == nil ||
+				result.ExecutionID != execution.ID ||
+				result.AttemptID != execution.Attempt.ID ||
+				result.AttemptNo != 1 ||
+				result.AttemptStatus != testCase.attemptStatus ||
+				result.ExecutionStatus != StatusPending ||
+				!result.WillRetry ||
+				result.NextDispatchAt == nil ||
+				!result.NextDispatchAt.Equal(wantNextDispatchAt) {
+				t.Fatalf("unexpected retry finalization result: %+v", result)
+			}
+
+			var executionStatus string
+			var nextDispatchAt time.Time
+			var executionFinishedAt *time.Time
+			if err := pool.QueryRow(ctx, `
+SELECT status, next_dispatch_at, finished_at
+FROM executions
+WHERE id = $1
+`, execution.ID).Scan(
+				&executionStatus,
+				&nextDispatchAt,
+				&executionFinishedAt,
+			); err != nil {
+				t.Fatalf("query retryable execution: %v", err)
+			}
+			if executionStatus != string(StatusPending) {
+				t.Fatalf("execution status = %q, want pending", executionStatus)
+			}
+			if !nextDispatchAt.Equal(wantNextDispatchAt) {
+				t.Fatalf(
+					"execution next_dispatch_at = %v, want %v",
+					nextDispatchAt,
+					wantNextDispatchAt,
+				)
+			}
+			if executionFinishedAt != nil {
+				t.Fatalf("execution finished_at = %v, want NULL", executionFinishedAt)
+			}
+
+			var attemptStatus string
+			var errorMessage *string
+			var attemptFinishedAt *time.Time
+			if err := pool.QueryRow(ctx, `
+SELECT status, error_message, finished_at
+FROM execution_attempts
+WHERE id = $1
+`, execution.Attempt.ID).Scan(
+				&attemptStatus,
+				&errorMessage,
+				&attemptFinishedAt,
+			); err != nil {
+				t.Fatalf("query retryable attempt: %v", err)
+			}
+			if attemptStatus != string(testCase.attemptStatus) {
+				t.Fatalf(
+					"attempt status = %q, want %q",
+					attemptStatus,
+					testCase.attemptStatus,
+				)
+			}
+			if errorMessage == nil || *errorMessage != testCase.errorMessage {
+				t.Fatalf(
+					"attempt error_message = %v, want %q",
+					errorMessage,
+					testCase.errorMessage,
+				)
+			}
+			if attemptFinishedAt == nil || !attemptFinishedAt.Equal(finishedAt) {
+				t.Fatalf("attempt finished_at = %v, want %v", attemptFinishedAt, finishedAt)
+			}
+
+			if count := queryCount(t, ctx, pool, `
+SELECT count(*)
+FROM execution_events
+WHERE execution_id = $1
+  AND entity_type = 'execution'
+  AND event_type = 'execution_retry_scheduled'
+  AND from_status = 'running'
+  AND to_status = 'pending'
+  AND actor_type = 'worker'
+  AND actor_id = $2
+`, execution.ID, runningInput.WorkerID); count != 1 {
+				t.Fatalf("execution retry event count = %d, want 1", count)
+			}
+			if count := queryCount(t, ctx, pool, `
+SELECT count(*)
+FROM execution_events
+WHERE execution_id = $1
+  AND attempt_id = $2
+  AND entity_type = 'attempt'
+  AND event_type = 'attempt_finished'
+  AND from_status = 'running'
+  AND to_status = $3
+  AND actor_type = 'worker'
+  AND actor_id = $4
+`, execution.ID, execution.Attempt.ID, string(testCase.attemptStatus), runningInput.WorkerID); count != 1 {
+				t.Fatalf("attempt finished event count = %d, want 1", count)
+			}
+
+			_, err = repo.ScheduleNextExecution(
+				ctx,
+				ScheduleNextExecutionInput{
+					Now:           wantNextDispatchAt.Add(-time.Microsecond),
+					AckDeadlineAt: wantNextDispatchAt.Add(time.Second),
+					ActorID:       "scheduler-test",
+				},
+			)
+			if !errors.Is(err, ErrNoPendingExecution) {
+				t.Fatalf("schedule before backoff error = %v, want ErrNoPendingExecution", err)
+			}
+
+			retry, err := repo.ScheduleNextExecution(
+				ctx,
+				ScheduleNextExecutionInput{
+					Now:           wantNextDispatchAt,
+					AckDeadlineAt: wantNextDispatchAt.Add(time.Second),
+					ActorID:       "scheduler-test",
+				},
+			)
+			if err != nil {
+				t.Fatalf("ScheduleNextExecution() retry error = %v", err)
+			}
+			if retry.ID != execution.ID || retry.Attempt.Number != 2 {
+				t.Fatalf("unexpected retry attempt: %+v", retry)
+			}
+		})
+	}
+
+	for _, testCase := range retryCases {
+		t.Run("finishes after retry budget is exhausted as "+testCase.name, func(t *testing.T) {
+			reset(t)
+
+			now := time.Now().UTC().Truncate(time.Microsecond)
+			execution := scheduleExecution(t, now)
+			if _, err := pool.Exec(ctx, `
+UPDATE executions
+SET max_attempts = 1
+WHERE id = $1
+`, execution.ID); err != nil {
+				t.Fatalf("set exhausted retry budget: %v", err)
+			}
+
+			runningInput := markRunning(
+				t,
+				execution,
+				"worker-exhausted-"+testCase.name,
+				now,
+			)
+			finishedAt := now.Add(2 * time.Second)
+
+			result, err := repo.FinalizeExecutionAttempt(
+				ctx,
+				FinalizeExecutionAttemptInput{
+					ExecutionID:  execution.ID,
+					AttemptID:    execution.Attempt.ID,
+					FencingToken: execution.Attempt.FencingToken,
+					Status:       testCase.status,
+					ErrorMessage: testCase.errorMessage,
+					FinishedAt:   finishedAt,
+					WorkerID:     runningInput.WorkerID,
+				},
+			)
+			if err != nil {
+				t.Fatalf("FinalizeExecutionAttempt() error = %v", err)
+			}
+			if result == nil ||
+				result.ExecutionStatus != testCase.status ||
+				result.AttemptStatus != testCase.attemptStatus ||
+				result.WillRetry ||
+				result.NextDispatchAt != nil {
+				t.Fatalf("unexpected exhausted finalization result: %+v", result)
+			}
+
+			var executionStatus string
+			var executionFinishedAt *time.Time
+			if err := pool.QueryRow(ctx, `
+SELECT status, finished_at
+FROM executions
+WHERE id = $1
+`, execution.ID).Scan(&executionStatus, &executionFinishedAt); err != nil {
+				t.Fatalf("query exhausted execution: %v", err)
+			}
+			if executionStatus != string(testCase.status) {
+				t.Fatalf(
+					"execution status = %q, want %q",
+					executionStatus,
+					testCase.status,
+				)
+			}
+			if executionFinishedAt == nil || !executionFinishedAt.Equal(finishedAt) {
+				t.Fatalf("execution finished_at = %v, want %v", executionFinishedAt, finishedAt)
+			}
+
+			if count := queryCount(t, ctx, pool, `
+SELECT count(*)
+FROM execution_events
+WHERE execution_id = $1
+  AND entity_type = 'execution'
+  AND event_type = 'execution_finished'
+  AND from_status = 'running'
+  AND to_status = $2
+  AND actor_type = 'worker'
+  AND actor_id = $3
+`, execution.ID, string(testCase.status), runningInput.WorkerID); count != 1 {
+				t.Fatalf("execution finished event count = %d, want 1", count)
+			}
+		})
+	}
+
 	t.Run("stale fencing token cannot complete execution", func(t *testing.T) {
 		reset(t)
 
@@ -856,7 +1117,7 @@ WHERE execution_id = $1
 		execution := scheduleExecution(t, now)
 		runningInput := markRunning(t, execution, "worker-stale-result", now)
 
-		err := repo.CompleteExecution(ctx, CompleteExecutionInput{
+		_, err := repo.FinalizeExecutionAttempt(ctx, FinalizeExecutionAttemptInput{
 			ExecutionID:  execution.ID,
 			AttemptID:    execution.Attempt.ID,
 			FencingToken: execution.Attempt.FencingToken + 1,
@@ -893,7 +1154,7 @@ WHERE execution_id = $1
 		execution := scheduleExecution(t, now)
 		runningInput := markRunning(t, execution, "worker-invalid-status", now)
 
-		err := repo.CompleteExecution(ctx, CompleteExecutionInput{
+		_, err := repo.FinalizeExecutionAttempt(ctx, FinalizeExecutionAttemptInput{
 			ExecutionID:  execution.ID,
 			AttemptID:    execution.Attempt.ID,
 			FencingToken: execution.Attempt.FencingToken,
@@ -920,7 +1181,7 @@ WHERE execution_id = $1
 		now := time.Now().UTC().Truncate(time.Microsecond)
 		execution := scheduleExecution(t, now)
 		runningInput := markRunning(t, execution, "worker-duplicate-result", now)
-		input := CompleteExecutionInput{
+		input := FinalizeExecutionAttemptInput{
 			ExecutionID:  execution.ID,
 			AttemptID:    execution.Attempt.ID,
 			FencingToken: execution.Attempt.FencingToken,
@@ -930,13 +1191,13 @@ WHERE execution_id = $1
 			WorkerID:     runningInput.WorkerID,
 		}
 
-		if err := repo.CompleteExecution(ctx, input); err != nil {
-			t.Fatalf("first CompleteExecution() error = %v", err)
+		if _, err := repo.FinalizeExecutionAttempt(ctx, input); err != nil {
+			t.Fatalf("first FinalizeExecutionAttempt() error = %v", err)
 		}
 
 		input.Output = []byte("second result")
 		input.FinishedAt = input.FinishedAt.Add(time.Second)
-		err := repo.CompleteExecution(ctx, input)
+		_, err := repo.FinalizeExecutionAttempt(ctx, input)
 		if !errors.Is(err, ErrAttemptStateConflict) {
 			t.Fatalf("second error = %v, want ErrAttemptStateConflict", err)
 		}
@@ -980,7 +1241,7 @@ WHERE id = $1
 			t.Fatalf("seed execution conflict: %v", err)
 		}
 
-		err = repo.CompleteExecution(ctx, CompleteExecutionInput{
+		_, err = repo.FinalizeExecutionAttempt(ctx, FinalizeExecutionAttemptInput{
 			ExecutionID:  execution.ID,
 			AttemptID:    execution.Attempt.ID,
 			FencingToken: execution.Attempt.FencingToken,
@@ -1035,11 +1296,11 @@ WHERE execution_id = $1
 			t.Fatalf("MarkExecutionRunning() error = %v, want ErrInvalidTransitionInput", err)
 		}
 
-		if err := repo.CompleteExecution(
+		if _, err := repo.FinalizeExecutionAttempt(
 			ctx,
-			CompleteExecutionInput{},
+			FinalizeExecutionAttemptInput{},
 		); !errors.Is(err, ErrInvalidTransitionInput) {
-			t.Fatalf("CompleteExecution() error = %v, want ErrInvalidTransitionInput", err)
+			t.Fatalf("FinalizeExecutionAttempt() error = %v, want ErrInvalidTransitionInput", err)
 		}
 	})
 }
