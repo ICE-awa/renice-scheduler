@@ -119,6 +119,7 @@ func TestStaleTaskResultReleasesMatchingWorker(t *testing.T) {
 				h,
 				assignment,
 				workerv1.TaskResultStatus_TASK_RESULT_STATUS_COMPLETED,
+				workerv1.FailureDisposition_FAILURE_DISPOSITION_UNSPECIFIED,
 				[]byte("late result"),
 				"",
 			)

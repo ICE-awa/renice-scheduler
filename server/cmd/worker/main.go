@@ -37,7 +37,11 @@ func main() {
 	}
 
 	s := grpc.NewServer()
-	workerv1.RegisterWorkerServiceServer(s, worker.NewServer(cfg.Pod.Name))
+	executor := worker.NewHTTPExecutor()
+	workerv1.RegisterWorkerServiceServer(
+		s,
+		worker.NewServerWithExecutor(cfg.Pod.Name, executor),
+	)
 
 	registry, err := worker.NewRegistry([]string{cfg.Etcd.Endpoint})
 	if err != nil {

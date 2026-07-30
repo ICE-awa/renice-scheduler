@@ -116,6 +116,7 @@ func TestShouldRetryWorkerResult(t *testing.T) {
 	testCases := []struct {
 		name        string
 		status      Status
+		retryable   bool
 		attemptNo   int
 		maxAttempts int
 		want        bool
@@ -123,6 +124,7 @@ func TestShouldRetryWorkerResult(t *testing.T) {
 		{
 			name:        "failed result with retry budget",
 			status:      StatusFailed,
+			retryable:   true,
 			attemptNo:   1,
 			maxAttempts: 3,
 			want:        true,
@@ -130,6 +132,7 @@ func TestShouldRetryWorkerResult(t *testing.T) {
 		{
 			name:        "timeout result with retry budget",
 			status:      StatusTimeout,
+			retryable:   true,
 			attemptNo:   2,
 			maxAttempts: 3,
 			want:        true,
@@ -137,13 +140,21 @@ func TestShouldRetryWorkerResult(t *testing.T) {
 		{
 			name:        "failed result exhausts retry budget",
 			status:      StatusFailed,
+			retryable:   true,
 			attemptNo:   3,
 			maxAttempts: 3,
 		},
 		{
 			name:        "timeout result exceeds retry budget",
 			status:      StatusTimeout,
+			retryable:   true,
 			attemptNo:   4,
+			maxAttempts: 3,
+		},
+		{
+			name:        "permanent failure is terminal despite retry budget",
+			status:      StatusFailed,
+			attemptNo:   1,
 			maxAttempts: 3,
 		},
 		{
@@ -178,13 +189,15 @@ func TestShouldRetryWorkerResult(t *testing.T) {
 
 			got := shouldRetryWorkerResult(
 				testCase.status,
+				testCase.retryable,
 				testCase.attemptNo,
 				testCase.maxAttempts,
 			)
 			if got != testCase.want {
 				t.Fatalf(
-					"shouldRetryWorkerResult(%q, %d, %d) = %t, want %t",
+					"shouldRetryWorkerResult(%q, %t, %d, %d) = %t, want %t",
 					testCase.status,
+					testCase.retryable,
 					testCase.attemptNo,
 					testCase.maxAttempts,
 					got,

@@ -337,6 +337,11 @@ func (r *TaskRepository) FinalizeExecutionAttempt(
 		input.FinishedAt.IsZero() {
 		return nil, ErrInvalidTransitionInput
 	}
+	if input.Retryable &&
+		input.Status != StatusFailed &&
+		input.Status != StatusTimeout {
+		return nil, ErrInvalidTransitionInput
+	}
 
 	attemptTo, err := terminalAttemptStatus(input.Status)
 	if err != nil {
@@ -400,6 +405,7 @@ FOR UPDATE OF a, e
 
 	willRetry := shouldRetryWorkerResult(
 		input.Status,
+		input.Retryable,
 		attemptNo,
 		maxAttempts,
 	)
@@ -422,10 +428,15 @@ FOR UPDATE OF a, e
 		executionEventType = "execution_retry_scheduled"
 		executionEventMessage =
 			"worker reported retryable result; retry scheduled"
+	} else if input.Retryable &&
+		(input.Status == StatusFailed ||
+			input.Status == StatusTimeout) {
+		executionEventMessage =
+			"worker reported retryable result; retry budget exhausted"
 	} else if input.Status == StatusFailed ||
 		input.Status == StatusTimeout {
 		executionEventMessage =
-			"worker reported retryable result; retry budget exhausted"
+			"worker reported permanent execution failure"
 	}
 
 	tag, err := tx.Exec(ctx, `

@@ -103,6 +103,7 @@ type FinalizeExecutionAttemptInput struct {
 	AttemptID    string
 	FencingToken int64
 	Status       Status
+	Retryable    bool
 	Output       []byte
 	ErrorMessage string
 	FinishedAt   time.Time

@@ -175,6 +175,55 @@ func (TaskResultStatus) EnumDescriptor() ([]byte, []int) {
 	return file_proto_worker_v1_worker_proto_rawDescGZIP(), []int{2}
 }
 
+type FailureDisposition int32
+
+const (
+	FailureDisposition_FAILURE_DISPOSITION_UNSPECIFIED FailureDisposition = 0
+	FailureDisposition_FAILURE_DISPOSITION_RETRYABLE   FailureDisposition = 1
+	FailureDisposition_FAILURE_DISPOSITION_PERMANENT   FailureDisposition = 2
+)
+
+// Enum value maps for FailureDisposition.
+var (
+	FailureDisposition_name = map[int32]string{
+		0: "FAILURE_DISPOSITION_UNSPECIFIED",
+		1: "FAILURE_DISPOSITION_RETRYABLE",
+		2: "FAILURE_DISPOSITION_PERMANENT",
+	}
+	FailureDisposition_value = map[string]int32{
+		"FAILURE_DISPOSITION_UNSPECIFIED": 0,
+		"FAILURE_DISPOSITION_RETRYABLE":   1,
+		"FAILURE_DISPOSITION_PERMANENT":   2,
+	}
+)
+
+func (x FailureDisposition) Enum() *FailureDisposition {
+	p := new(FailureDisposition)
+	*p = x
+	return p
+}
+
+func (x FailureDisposition) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (FailureDisposition) Descriptor() protoreflect.EnumDescriptor {
+	return file_proto_worker_v1_worker_proto_enumTypes[3].Descriptor()
+}
+
+func (FailureDisposition) Type() protoreflect.EnumType {
+	return &file_proto_worker_v1_worker_proto_enumTypes[3]
+}
+
+func (x FailureDisposition) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use FailureDisposition.Descriptor instead.
+func (FailureDisposition) EnumDescriptor() ([]byte, []int) {
+	return file_proto_worker_v1_worker_proto_rawDescGZIP(), []int{3}
+}
+
 type TaskAssignment struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	TaskId        string                 `protobuf:"bytes,1,opt,name=task_id,json=taskId,proto3" json:"task_id,omitempty"`
@@ -412,15 +461,16 @@ func (x *HeartBeat) GetCurrentFencingToken() int64 {
 }
 
 type TaskResult struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ExecutionId   string                 `protobuf:"bytes,1,opt,name=execution_id,json=executionId,proto3" json:"execution_id,omitempty"`
-	AttemptId     string                 `protobuf:"bytes,2,opt,name=attempt_id,json=attemptId,proto3" json:"attempt_id,omitempty"`
-	FencingToken  int64                  `protobuf:"varint,3,opt,name=fencing_token,json=fencingToken,proto3" json:"fencing_token,omitempty"`
-	Status        TaskResultStatus       `protobuf:"varint,4,opt,name=status,proto3,enum=worker.v1.TaskResultStatus" json:"status,omitempty"`
-	Output        []byte                 `protobuf:"bytes,5,opt,name=output,proto3" json:"output,omitempty"`
-	Error         string                 `protobuf:"bytes,6,opt,name=error,proto3" json:"error,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	ExecutionId        string                 `protobuf:"bytes,1,opt,name=execution_id,json=executionId,proto3" json:"execution_id,omitempty"`
+	AttemptId          string                 `protobuf:"bytes,2,opt,name=attempt_id,json=attemptId,proto3" json:"attempt_id,omitempty"`
+	FencingToken       int64                  `protobuf:"varint,3,opt,name=fencing_token,json=fencingToken,proto3" json:"fencing_token,omitempty"`
+	Status             TaskResultStatus       `protobuf:"varint,4,opt,name=status,proto3,enum=worker.v1.TaskResultStatus" json:"status,omitempty"`
+	Output             []byte                 `protobuf:"bytes,5,opt,name=output,proto3" json:"output,omitempty"`
+	Error              string                 `protobuf:"bytes,6,opt,name=error,proto3" json:"error,omitempty"`
+	FailureDisposition FailureDisposition     `protobuf:"varint,7,opt,name=failure_disposition,json=failureDisposition,proto3,enum=worker.v1.FailureDisposition" json:"failure_disposition,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *TaskResult) Reset() {
@@ -493,6 +543,13 @@ func (x *TaskResult) GetError() string {
 		return x.Error
 	}
 	return ""
+}
+
+func (x *TaskResult) GetFailureDisposition() FailureDisposition {
+	if x != nil {
+		return x.FailureDisposition
+	}
+	return FailureDisposition_FAILURE_DISPOSITION_UNSPECIFIED
 }
 
 type SchedulerMessage struct {
@@ -693,7 +750,7 @@ const file_proto_worker_v1_worker_proto_rawDesc = "" +
 	"\x05state\x18\x01 \x01(\x0e2\x16.worker.v1.WorkerStateR\x05state\x120\n" +
 	"\x14current_execution_id\x18\x02 \x01(\tR\x12currentExecutionId\x12,\n" +
 	"\x12current_attempt_id\x18\x03 \x01(\tR\x10currentAttemptId\x122\n" +
-	"\x15current_fencing_token\x18\x04 \x01(\x03R\x13currentFencingToken\"\xd6\x01\n" +
+	"\x15current_fencing_token\x18\x04 \x01(\x03R\x13currentFencingToken\"\xa6\x02\n" +
 	"\n" +
 	"TaskResult\x12!\n" +
 	"\fexecution_id\x18\x01 \x01(\tR\vexecutionId\x12\x1d\n" +
@@ -702,7 +759,8 @@ const file_proto_worker_v1_worker_proto_rawDesc = "" +
 	"\rfencing_token\x18\x03 \x01(\x03R\ffencingToken\x123\n" +
 	"\x06status\x18\x04 \x01(\x0e2\x1b.worker.v1.TaskResultStatusR\x06status\x12\x16\n" +
 	"\x06output\x18\x05 \x01(\fR\x06output\x12\x14\n" +
-	"\x05error\x18\x06 \x01(\tR\x05error\"W\n" +
+	"\x05error\x18\x06 \x01(\tR\x05error\x12N\n" +
+	"\x13failure_disposition\x18\a \x01(\x0e2\x1d.worker.v1.FailureDispositionR\x12failureDisposition\"W\n" +
 	"\x10SchedulerMessage\x12;\n" +
 	"\n" +
 	"assignment\x18\x01 \x01(\v2\x19.worker.v1.TaskAssignmentH\x00R\n" +
@@ -727,7 +785,11 @@ const file_proto_worker_v1_worker_proto_rawDesc = "" +
 	"\x1cTASK_RESULT_STATUS_COMPLETED\x10\x01\x12\x1d\n" +
 	"\x19TASK_RESULT_STATUS_FAILED\x10\x02\x12\x1e\n" +
 	"\x1aTASK_RESULT_STATUS_TIMEOUT\x10\x03\x12 \n" +
-	"\x1cTASK_RESULT_STATUS_CANCELLED\x10\x042U\n" +
+	"\x1cTASK_RESULT_STATUS_CANCELLED\x10\x04*\x7f\n" +
+	"\x12FailureDisposition\x12#\n" +
+	"\x1fFAILURE_DISPOSITION_UNSPECIFIED\x10\x00\x12!\n" +
+	"\x1dFAILURE_DISPOSITION_RETRYABLE\x10\x01\x12!\n" +
+	"\x1dFAILURE_DISPOSITION_PERMANENT\x10\x022U\n" +
 	"\rWorkerService\x12D\n" +
 	"\aConnect\x12\x1b.worker.v1.SchedulerMessage\x1a\x18.worker.v1.WorkerMessage(\x010\x01B<Z:github.com/ICE-awa/renice-scheduler/gen/worker/v1;workerv1b\x06proto3"
 
@@ -743,36 +805,38 @@ func file_proto_worker_v1_worker_proto_rawDescGZIP() []byte {
 	return file_proto_worker_v1_worker_proto_rawDescData
 }
 
-var file_proto_worker_v1_worker_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
+var file_proto_worker_v1_worker_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
 var file_proto_worker_v1_worker_proto_msgTypes = make([]protoimpl.MessageInfo, 6)
 var file_proto_worker_v1_worker_proto_goTypes = []any{
 	(WorkerState)(0),              // 0: worker.v1.WorkerState
 	(AssignmentAckStatus)(0),      // 1: worker.v1.AssignmentAckStatus
 	(TaskResultStatus)(0),         // 2: worker.v1.TaskResultStatus
-	(*TaskAssignment)(nil),        // 3: worker.v1.TaskAssignment
-	(*AssignmentAck)(nil),         // 4: worker.v1.AssignmentAck
-	(*HeartBeat)(nil),             // 5: worker.v1.HeartBeat
-	(*TaskResult)(nil),            // 6: worker.v1.TaskResult
-	(*SchedulerMessage)(nil),      // 7: worker.v1.SchedulerMessage
-	(*WorkerMessage)(nil),         // 8: worker.v1.WorkerMessage
-	(*timestamppb.Timestamp)(nil), // 9: google.protobuf.Timestamp
+	(FailureDisposition)(0),       // 3: worker.v1.FailureDisposition
+	(*TaskAssignment)(nil),        // 4: worker.v1.TaskAssignment
+	(*AssignmentAck)(nil),         // 5: worker.v1.AssignmentAck
+	(*HeartBeat)(nil),             // 6: worker.v1.HeartBeat
+	(*TaskResult)(nil),            // 7: worker.v1.TaskResult
+	(*SchedulerMessage)(nil),      // 8: worker.v1.SchedulerMessage
+	(*WorkerMessage)(nil),         // 9: worker.v1.WorkerMessage
+	(*timestamppb.Timestamp)(nil), // 10: google.protobuf.Timestamp
 }
 var file_proto_worker_v1_worker_proto_depIdxs = []int32{
-	9, // 0: worker.v1.TaskAssignment.deadline_at:type_name -> google.protobuf.Timestamp
-	1, // 1: worker.v1.AssignmentAck.status:type_name -> worker.v1.AssignmentAckStatus
-	0, // 2: worker.v1.HeartBeat.state:type_name -> worker.v1.WorkerState
-	2, // 3: worker.v1.TaskResult.status:type_name -> worker.v1.TaskResultStatus
-	3, // 4: worker.v1.SchedulerMessage.assignment:type_name -> worker.v1.TaskAssignment
-	5, // 5: worker.v1.WorkerMessage.heartbeat:type_name -> worker.v1.HeartBeat
-	4, // 6: worker.v1.WorkerMessage.ack:type_name -> worker.v1.AssignmentAck
-	6, // 7: worker.v1.WorkerMessage.result:type_name -> worker.v1.TaskResult
-	7, // 8: worker.v1.WorkerService.Connect:input_type -> worker.v1.SchedulerMessage
-	8, // 9: worker.v1.WorkerService.Connect:output_type -> worker.v1.WorkerMessage
-	9, // [9:10] is the sub-list for method output_type
-	8, // [8:9] is the sub-list for method input_type
-	8, // [8:8] is the sub-list for extension type_name
-	8, // [8:8] is the sub-list for extension extendee
-	0, // [0:8] is the sub-list for field type_name
+	10, // 0: worker.v1.TaskAssignment.deadline_at:type_name -> google.protobuf.Timestamp
+	1,  // 1: worker.v1.AssignmentAck.status:type_name -> worker.v1.AssignmentAckStatus
+	0,  // 2: worker.v1.HeartBeat.state:type_name -> worker.v1.WorkerState
+	2,  // 3: worker.v1.TaskResult.status:type_name -> worker.v1.TaskResultStatus
+	3,  // 4: worker.v1.TaskResult.failure_disposition:type_name -> worker.v1.FailureDisposition
+	4,  // 5: worker.v1.SchedulerMessage.assignment:type_name -> worker.v1.TaskAssignment
+	6,  // 6: worker.v1.WorkerMessage.heartbeat:type_name -> worker.v1.HeartBeat
+	5,  // 7: worker.v1.WorkerMessage.ack:type_name -> worker.v1.AssignmentAck
+	7,  // 8: worker.v1.WorkerMessage.result:type_name -> worker.v1.TaskResult
+	8,  // 9: worker.v1.WorkerService.Connect:input_type -> worker.v1.SchedulerMessage
+	9,  // 10: worker.v1.WorkerService.Connect:output_type -> worker.v1.WorkerMessage
+	10, // [10:11] is the sub-list for method output_type
+	9,  // [9:10] is the sub-list for method input_type
+	9,  // [9:9] is the sub-list for extension type_name
+	9,  // [9:9] is the sub-list for extension extendee
+	0,  // [0:9] is the sub-list for field type_name
 }
 
 func init() { file_proto_worker_v1_worker_proto_init() }
@@ -793,7 +857,7 @@ func file_proto_worker_v1_worker_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_worker_v1_worker_proto_rawDesc), len(file_proto_worker_v1_worker_proto_rawDesc)),
-			NumEnums:      3,
+			NumEnums:      4,
 			NumMessages:   6,
 			NumExtensions: 0,
 			NumServices:   1,

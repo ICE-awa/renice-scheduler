@@ -726,6 +726,12 @@ WHERE execution_id = $1
 			attemptStatus: AttemptStatusCancelled,
 			errorMessage:  "execution cancelled",
 		},
+		{
+			name:          "permanent failure",
+			status:        StatusFailed,
+			attemptStatus: AttemptStatusFailed,
+			errorMessage:  "invalid task payload",
+		},
 	}
 
 	for _, testCase := range terminalCases {
@@ -892,6 +898,7 @@ WHERE execution_id = $1
 					AttemptID:    execution.Attempt.ID,
 					FencingToken: execution.Attempt.FencingToken,
 					Status:       testCase.status,
+					Retryable:    true,
 					ErrorMessage: testCase.errorMessage,
 					FinishedAt:   finishedAt,
 					WorkerID:     runningInput.WorkerID,
@@ -1058,6 +1065,7 @@ WHERE id = $1
 					AttemptID:    execution.Attempt.ID,
 					FencingToken: execution.Attempt.FencingToken,
 					Status:       testCase.status,
+					Retryable:    true,
 					ErrorMessage: testCase.errorMessage,
 					FinishedAt:   finishedAt,
 					WorkerID:     runningInput.WorkerID,
@@ -1301,6 +1309,24 @@ WHERE execution_id = $1
 			FinalizeExecutionAttemptInput{},
 		); !errors.Is(err, ErrInvalidTransitionInput) {
 			t.Fatalf("FinalizeExecutionAttempt() error = %v, want ErrInvalidTransitionInput", err)
+		}
+
+		if _, err := repo.FinalizeExecutionAttempt(
+			ctx,
+			FinalizeExecutionAttemptInput{
+				ExecutionID:  "execution-invalid-retryable",
+				AttemptID:    "attempt-invalid-retryable",
+				FencingToken: 1,
+				Status:       StatusSuccess,
+				Retryable:    true,
+				FinishedAt:   time.Now().UTC(),
+				WorkerID:     "worker-invalid-retryable",
+			},
+		); !errors.Is(err, ErrInvalidTransitionInput) {
+			t.Fatalf(
+				"retryable success error = %v, want ErrInvalidTransitionInput",
+				err,
+			)
 		}
 	})
 }

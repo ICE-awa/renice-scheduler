@@ -427,6 +427,7 @@ func sendTaskResult(
 	h *schedulerTestHarness,
 	assignment *workerv1.TaskAssignment,
 	status workerv1.TaskResultStatus,
+	disposition workerv1.FailureDisposition,
 	output []byte,
 	errorMessage string,
 ) {
@@ -435,12 +436,13 @@ func sendTaskResult(
 			WorkerId: "worker-test",
 			Body: &workerv1.WorkerMessage_Result{
 				Result: &workerv1.TaskResult{
-					ExecutionId:  assignment.ExecutionId,
-					AttemptId:    assignment.AttemptId,
-					FencingToken: assignment.FencingToken,
-					Status:       status,
-					Output:       output,
-					Error:        errorMessage,
+					ExecutionId:        assignment.ExecutionId,
+					AttemptId:          assignment.AttemptId,
+					FencingToken:       assignment.FencingToken,
+					Status:             status,
+					FailureDisposition: disposition,
+					Output:             output,
+					Error:              errorMessage,
 				},
 			},
 		},
@@ -860,6 +862,74 @@ func TestResultStatusToExecutionStatus(t *testing.T) {
 	}
 }
 
+func TestResultFailureRetryable(t *testing.T) {
+	testCases := []struct {
+		name        string
+		status      workerv1.TaskResultStatus
+		disposition workerv1.FailureDisposition
+		want        bool
+		wantErr     error
+	}{
+		{
+			name:   "completed result has no failure disposition",
+			status: workerv1.TaskResultStatus_TASK_RESULT_STATUS_COMPLETED,
+		},
+		{
+			name:        "completed result rejects retryable disposition",
+			status:      workerv1.TaskResultStatus_TASK_RESULT_STATUS_COMPLETED,
+			disposition: workerv1.FailureDisposition_FAILURE_DISPOSITION_RETRYABLE,
+			wantErr:     ErrInvalidTaskResult,
+		},
+		{
+			name:        "failed result can be retryable",
+			status:      workerv1.TaskResultStatus_TASK_RESULT_STATUS_FAILED,
+			disposition: workerv1.FailureDisposition_FAILURE_DISPOSITION_RETRYABLE,
+			want:        true,
+		},
+		{
+			name:        "failed result can be permanent",
+			status:      workerv1.TaskResultStatus_TASK_RESULT_STATUS_FAILED,
+			disposition: workerv1.FailureDisposition_FAILURE_DISPOSITION_PERMANENT,
+		},
+		{
+			name:    "failed result requires disposition",
+			status:  workerv1.TaskResultStatus_TASK_RESULT_STATUS_FAILED,
+			wantErr: ErrInvalidTaskResult,
+		},
+		{
+			name:        "timeout result can be retryable",
+			status:      workerv1.TaskResultStatus_TASK_RESULT_STATUS_TIMEOUT,
+			disposition: workerv1.FailureDisposition_FAILURE_DISPOSITION_RETRYABLE,
+			want:        true,
+		},
+		{
+			name:        "timeout result can be permanent",
+			status:      workerv1.TaskResultStatus_TASK_RESULT_STATUS_TIMEOUT,
+			disposition: workerv1.FailureDisposition_FAILURE_DISPOSITION_PERMANENT,
+		},
+		{
+			name:    "unspecified status is rejected",
+			status:  workerv1.TaskResultStatus_TASK_RESULT_STATUS_UNSPECIFIED,
+			wantErr: ErrInvalidTaskResult,
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			got, err := resultFailureRetryable(
+				testCase.status,
+				testCase.disposition,
+			)
+			if !errors.Is(err, testCase.wantErr) {
+				t.Fatalf("error = %v, want %v", err, testCase.wantErr)
+			}
+			if got != testCase.want {
+				t.Fatalf("retryable = %t, want %t", got, testCase.want)
+			}
+		})
+	}
+}
+
 func TestDispatchNextExecutionDoesNotScheduleWithoutIdleWorker(t *testing.T) {
 	repo := &fakeExecutionRepository{
 		scheduled: newTestScheduledExecution("no-idle", 501),
@@ -1011,6 +1081,7 @@ func TestTaskResultWaitsUntilAcceptedAckIsPersisted(t *testing.T) {
 		h,
 		sent,
 		workerv1.TaskResultStatus_TASK_RESULT_STATUS_COMPLETED,
+		workerv1.FailureDisposition_FAILURE_DISPOSITION_UNSPECIFIED,
 		[]byte("queued result"),
 		"",
 	)
@@ -1052,6 +1123,7 @@ func TestTaskResultPersistsBeforeWorkerReturnsIdle(t *testing.T) {
 		h,
 		sent,
 		workerv1.TaskResultStatus_TASK_RESULT_STATUS_COMPLETED,
+		workerv1.FailureDisposition_FAILURE_DISPOSITION_UNSPECIFIED,
 		[]byte(`{"result":"ok"}`),
 		"",
 	)
@@ -1133,6 +1205,7 @@ func TestRetryableTaskResultStillReleasesWorker(t *testing.T) {
 		h,
 		sent,
 		workerv1.TaskResultStatus_TASK_RESULT_STATUS_FAILED,
+		workerv1.FailureDisposition_FAILURE_DISPOSITION_RETRYABLE,
 		nil,
 		"executor failed",
 	)
@@ -1147,6 +1220,9 @@ func TestRetryableTaskResultStillReleasesWorker(t *testing.T) {
 			"FinalizeExecutionAttempt Status = %q, want failed",
 			gotRepo.finalizeInputs[0].Status,
 		)
+	}
+	if !gotRepo.finalizeInputs[0].Retryable {
+		t.Fatal("FinalizeExecutionAttempt Retryable = false, want true")
 	}
 
 	gotWorker := snapshotWorker(h.scheduler, h.worker)
@@ -1182,6 +1258,7 @@ func TestNilTaskFinalizationRemovesWorker(t *testing.T) {
 		h,
 		sent,
 		workerv1.TaskResultStatus_TASK_RESULT_STATUS_COMPLETED,
+		workerv1.FailureDisposition_FAILURE_DISPOSITION_UNSPECIFIED,
 		[]byte("result"),
 		"",
 	)
@@ -1221,6 +1298,7 @@ func TestDispatchNextExecutionMarkFailureClosesWorker(t *testing.T) {
 		h,
 		sent,
 		workerv1.TaskResultStatus_TASK_RESULT_STATUS_COMPLETED,
+		workerv1.FailureDisposition_FAILURE_DISPOSITION_UNSPECIFIED,
 		[]byte("must not be persisted"),
 		"",
 	)
@@ -1302,6 +1380,7 @@ func TestTaskResultPersistenceFailureRemovesWorker(t *testing.T) {
 		h,
 		sent,
 		workerv1.TaskResultStatus_TASK_RESULT_STATUS_FAILED,
+		workerv1.FailureDisposition_FAILURE_DISPOSITION_RETRYABLE,
 		nil,
 		"executor failed",
 	)

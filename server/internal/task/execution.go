@@ -60,10 +60,12 @@ func (execution *Execution) Transition(to Status) error {
 
 func shouldRetryWorkerResult(
 	status Status,
+	retryable bool,
 	attemptNo int,
 	maxAttempts int,
 ) bool {
-	if attemptNo <= 0 ||
+	if !retryable ||
+		attemptNo <= 0 ||
 		maxAttempts <= 0 ||
 		attemptNo >= maxAttempts {
 		return false

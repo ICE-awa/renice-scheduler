@@ -583,6 +583,48 @@ func resultStatusToExecutionStatus(
 	}
 }
 
+func resultFailureRetryable(
+	status workerv1.TaskResultStatus,
+	disposition workerv1.FailureDisposition,
+) (bool, error) {
+	switch status {
+	case workerv1.TaskResultStatus_TASK_RESULT_STATUS_COMPLETED,
+		workerv1.TaskResultStatus_TASK_RESULT_STATUS_CANCELLED:
+		if disposition != workerv1.FailureDisposition_FAILURE_DISPOSITION_UNSPECIFIED {
+			return false, fmt.Errorf(
+				"%w: status %q cannot have failure disposition %q",
+				ErrInvalidTaskResult,
+				status.String(),
+				disposition.String(),
+			)
+		}
+		return false, nil
+
+	case workerv1.TaskResultStatus_TASK_RESULT_STATUS_FAILED,
+		workerv1.TaskResultStatus_TASK_RESULT_STATUS_TIMEOUT:
+		switch disposition {
+		case workerv1.FailureDisposition_FAILURE_DISPOSITION_RETRYABLE:
+			return true, nil
+		case workerv1.FailureDisposition_FAILURE_DISPOSITION_PERMANENT:
+			return false, nil
+		default:
+			return false, fmt.Errorf(
+				"%w: status %q requires a valid failure disposition, got %q",
+				ErrInvalidTaskResult,
+				status.String(),
+				disposition.String(),
+			)
+		}
+
+	default:
+		return false, fmt.Errorf(
+			"%w: %q",
+			ErrInvalidTaskResult,
+			status.String(),
+		)
+	}
+}
+
 func (s *Scheduler) finalizeExecutionAttemptFromResult(
 	worker *workerConn,
 	result *workerv1.TaskResult,
@@ -590,8 +632,18 @@ func (s *Scheduler) finalizeExecutionAttemptFromResult(
 	if s.taskRepo == nil {
 		return nil, ErrTaskRepositoryUnavailable
 	}
+	if result == nil {
+		return nil, fmt.Errorf("%w: result is nil", ErrInvalidTaskResult)
+	}
 
 	status, err := resultStatusToExecutionStatus(result.Status)
+	if err != nil {
+		return nil, err
+	}
+	retryable, err := resultFailureRetryable(
+		result.Status,
+		result.FailureDisposition,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -611,6 +663,7 @@ func (s *Scheduler) finalizeExecutionAttemptFromResult(
 			AttemptID:    result.AttemptId,
 			FencingToken: result.FencingToken,
 			Status:       status,
+			Retryable:    retryable,
 			Output:       result.Output,
 			ErrorMessage: result.Error,
 			FinishedAt:   time.Now().UTC(),
@@ -1135,6 +1188,7 @@ func (s *Scheduler) handleWorkerStream(
 				slog.String("attempt_id", result.AttemptId),
 				slog.Int64("fencing_token", result.FencingToken),
 				slog.String("reported_status", result.Status.String()),
+				slog.String("failure_disposition", result.FailureDisposition.String()),
 				slog.String("attempt_status", string(finalization.AttemptStatus)),
 				slog.String("execution_status", string(finalization.ExecutionStatus)),
 				slog.Bool("will_retry", finalization.WillRetry),

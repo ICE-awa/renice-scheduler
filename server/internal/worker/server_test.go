@@ -436,6 +436,44 @@ func TestAssignmentDeadlineReturnsTimeout(t *testing.T) {
 			context.DeadlineExceeded.Error(),
 		)
 	}
+	if result.FailureDisposition !=
+		workerv1.FailureDisposition_FAILURE_DISPOSITION_RETRYABLE {
+		t.Fatalf(
+			"result failure disposition = %v, want retryable",
+			result.FailureDisposition,
+		)
+	}
+}
+
+func TestMissingFailureDispositionDefaultsToPermanent(t *testing.T) {
+	server := NewServerWithExecutor(
+		"worker-test",
+		ExecutorFunc(func(
+			ctx context.Context,
+			assignment *workerv1.TaskAssignment,
+		) *workerv1.TaskResult {
+			return &workerv1.TaskResult{
+				Status: workerv1.TaskResultStatus_TASK_RESULT_STATUS_FAILED,
+				Error:  "invalid task payload",
+			}
+		}),
+	)
+
+	result := server.executeAssignment(
+		context.Background(),
+		newTestAssignment("missing-disposition", 202),
+	)
+
+	if result.Status != workerv1.TaskResultStatus_TASK_RESULT_STATUS_FAILED {
+		t.Fatalf("result status = %v, want failed", result.Status)
+	}
+	if result.FailureDisposition !=
+		workerv1.FailureDisposition_FAILURE_DISPOSITION_PERMANENT {
+		t.Fatalf(
+			"result failure disposition = %v, want permanent",
+			result.FailureDisposition,
+		)
+	}
 }
 
 func TestInvalidAssignmentIsRejected(t *testing.T) {

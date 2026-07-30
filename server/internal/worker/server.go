@@ -137,24 +137,24 @@ func (s *Server) Connect(stream workerv1.WorkerService_ConnectServer) error {
 				}(assignment)
 			}
 
-			case event := <-resultCh:
-				if !sameAssignment(current, event.assignment) {
-					continue
-				}
+		case event := <-resultCh:
+			if !sameAssignment(current, event.assignment) {
+				continue
+			}
 
-				current = nil
+			current = nil
 
-				if err := stream.Send(&workerv1.WorkerMessage{
-					WorkerId: s.id,
-					Body: &workerv1.WorkerMessage_Result{
-						Result: event.result,
-					},
-				}); err != nil {
-					return err
-				}
+			if err := stream.Send(&workerv1.WorkerMessage{
+				WorkerId: s.id,
+				Body: &workerv1.WorkerMessage_Result{
+					Result: event.result,
+				},
+			}); err != nil {
+				return err
+			}
 
-			case <-ctx.Done():
-				return ctx.Err()
+		case <-ctx.Done():
+			return ctx.Err()
 		}
 	}
 }
@@ -243,8 +243,9 @@ func (s *Server) executeAssignment(
 
 	if result == nil {
 		result = &workerv1.TaskResult{
-			Status: workerv1.TaskResultStatus_TASK_RESULT_STATUS_FAILED,
-			Error:  "executor returned nil result",
+			Status:             workerv1.TaskResultStatus_TASK_RESULT_STATUS_FAILED,
+			Error:              "executor returned nil result",
+			FailureDisposition: workerv1.FailureDisposition_FAILURE_DISPOSITION_PERMANENT,
 		}
 	}
 
@@ -255,13 +256,42 @@ func (s *Server) executeAssignment(
 	if errors.Is(executionCtx.Err(), context.DeadlineExceeded) {
 		result.Status = workerv1.TaskResultStatus_TASK_RESULT_STATUS_TIMEOUT
 		result.Error = context.DeadlineExceeded.Error()
+		result.FailureDisposition =
+			workerv1.FailureDisposition_FAILURE_DISPOSITION_RETRYABLE
 		return result
 	}
 
 	if result.Status == workerv1.TaskResultStatus_TASK_RESULT_STATUS_UNSPECIFIED {
 		result.Status = workerv1.TaskResultStatus_TASK_RESULT_STATUS_FAILED
+		result.FailureDisposition =
+			workerv1.FailureDisposition_FAILURE_DISPOSITION_PERMANENT
 		if result.Error == "" {
 			result.Error = "executor returned unspecified status"
+		}
+	}
+
+	switch result.Status {
+	case workerv1.TaskResultStatus_TASK_RESULT_STATUS_FAILED,
+		workerv1.TaskResultStatus_TASK_RESULT_STATUS_TIMEOUT:
+		if result.FailureDisposition !=
+			workerv1.FailureDisposition_FAILURE_DISPOSITION_RETRYABLE &&
+			result.FailureDisposition !=
+				workerv1.FailureDisposition_FAILURE_DISPOSITION_PERMANENT {
+			result.FailureDisposition =
+				workerv1.FailureDisposition_FAILURE_DISPOSITION_PERMANENT
+		}
+
+	case workerv1.TaskResultStatus_TASK_RESULT_STATUS_COMPLETED,
+		workerv1.TaskResultStatus_TASK_RESULT_STATUS_CANCELLED:
+		result.FailureDisposition =
+			workerv1.FailureDisposition_FAILURE_DISPOSITION_UNSPECIFIED
+
+	default:
+		result.Status = workerv1.TaskResultStatus_TASK_RESULT_STATUS_FAILED
+		result.FailureDisposition =
+			workerv1.FailureDisposition_FAILURE_DISPOSITION_PERMANENT
+		if result.Error == "" {
+			result.Error = "executor returned invalid status"
 		}
 	}
 

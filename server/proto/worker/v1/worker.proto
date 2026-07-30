@@ -51,6 +51,12 @@ enum TaskResultStatus {
   TASK_RESULT_STATUS_CANCELLED = 4;
 }
 
+enum FailureDisposition {
+  FAILURE_DISPOSITION_UNSPECIFIED = 0;
+  FAILURE_DISPOSITION_RETRYABLE = 1;
+  FAILURE_DISPOSITION_PERMANENT = 2;
+}
+
 message TaskResult {
   string execution_id = 1;
   string attempt_id = 2;
@@ -58,6 +64,7 @@ message TaskResult {
   TaskResultStatus status = 4;
   bytes output = 5;
   string error = 6;
+  FailureDisposition failure_disposition = 7;
 }
 
 message SchedulerMessage {
