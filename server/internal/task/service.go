@@ -46,6 +46,12 @@ type TriggerManualExecutionCommand struct {
 	IdempotencyKey string
 }
 
+type CreateScheduleCommand struct {
+	TaskID       string
+	ScheduleType string
+	RunAt        time.Time
+}
+
 // Service 负责控制面的业务校验和默认值，不感知 HTTP 或 PostgreSQL。
 type Service struct {
 	repo ControlRepository
@@ -185,6 +191,48 @@ func (s *Service) TriggerManualExecution(
 	}
 	if record == nil {
 		return nil, errors.New("repository returned nil execution")
+	}
+	return record, nil
+}
+
+func (s *Service) CreateSchedule(
+	ctx context.Context,
+	command CreateScheduleCommand,
+) (*ScheduleRecord, error) {
+	if s == nil || s.repo == nil {
+		return nil, ErrControlRepositoryUnavailable
+	}
+
+	taskID := strings.TrimSpace(command.TaskID)
+	parsedTaskID, err := uuid.Parse(taskID)
+	if err != nil {
+		return nil, invalidControlInput("task_id must be a valid UUID")
+	}
+	taskID = parsedTaskID.String()
+
+	scheduleType := strings.ToLower(strings.TrimSpace(command.ScheduleType))
+	if scheduleType != ScheduleTypeOnce {
+		return nil, invalidControlInput("schedule_type must be once")
+	}
+	if command.RunAt.IsZero() {
+		return nil, invalidControlInput("run_at is required")
+	}
+
+	now := s.now().UTC()
+	runAt := command.RunAt.UTC()
+	if !runAt.After(now) {
+		return nil, invalidControlInput("run_at must be in the future")
+	}
+
+	record, err := s.repo.CreateOnceSchedule(ctx, CreateOnceScheduleInput{
+		TaskID: taskID,
+		RunAt:  runAt,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if record == nil {
+		return nil, errors.New("repository returned nil schedule")
 	}
 	return record, nil
 }

@@ -43,6 +43,8 @@ const (
 	defaultResultPersistTimeout = 5 * time.Second
 	defaultRecoveryTimeout      = 5 * time.Second
 	defaultRecoveryInterval     = time.Second
+	defaultScheduleTimeout      = 5 * time.Second
+	defaultScheduleInterval     = time.Second
 )
 
 var (
@@ -73,6 +75,7 @@ type Scheduler struct {
 	taskRepo             task.ExecutionRepository
 	assignmentAckTimeout time.Duration
 	recoveryInterval     time.Duration
+	scheduleInterval     time.Duration
 }
 
 func NewScheduler(endpoints []string, taskRepo task.ExecutionRepository) (*Scheduler, error) {
@@ -89,6 +92,7 @@ func NewScheduler(endpoints []string, taskRepo task.ExecutionRepository) (*Sched
 		taskRepo:             taskRepo,
 		assignmentAckTimeout: defaultAssignmentAckTimeout,
 		recoveryInterval:     defaultRecoveryInterval,
+		scheduleInterval:     defaultScheduleInterval,
 	}, nil
 }
 
@@ -187,10 +191,17 @@ func (s *Scheduler) runLeader(
 		s.runRecoveryLoop(leaderCtx)
 	}()
 
+	scheduleDone := make(chan struct{})
+	go func() {
+		defer close(scheduleDone)
+		s.runScheduleLoop(leaderCtx)
+	}()
+
 	defer func() {
 		cancel()
 		<-watchDone
 		<-recoveryDone
+		<-scheduleDone
 		s.clearWorkers()
 	}()
 
@@ -211,6 +222,74 @@ func (s *Scheduler) runLeader(
 		case <-ticker.C:
 			s.dispatchAvailableExecutions(leaderCtx)
 		}
+	}
+}
+
+func (s *Scheduler) runScheduleLoop(ctx context.Context) {
+	if s.taskRepo == nil {
+		<-ctx.Done()
+		return
+	}
+
+	interval := s.scheduleInterval
+	if interval <= 0 {
+		interval = defaultScheduleInterval
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		if err := s.materializeDueSchedules(ctx); err != nil && ctx.Err() == nil {
+			slog.Error("failed to materialize due schedules",
+				slog.String("error", err.Error()),
+			)
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (s *Scheduler) materializeDueSchedules(ctx context.Context) error {
+	for {
+		queryCtx, cancel := context.WithTimeout(ctx, defaultScheduleTimeout)
+		result, err := s.taskRepo.MaterializeNextDueSchedule(
+			queryCtx,
+			task.MaterializeNextDueScheduleInput{
+				Now:     time.Now().UTC(),
+				ActorID: "scheduler",
+			},
+		)
+		cancel()
+
+		if errors.Is(err, task.ErrNoDueSchedule) {
+			return nil
+		}
+		if errors.Is(err, task.ErrTaskNotFound) ||
+			errors.Is(err, task.ErrTaskUnavailable) {
+			slog.Warn("due schedule closed without execution",
+				slog.String("error", err.Error()),
+			)
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if result == nil {
+			return errors.New("repository returned nil materialized execution")
+		}
+
+		slog.Info("scheduled execution materialized",
+			slog.String("schedule_id", result.ScheduleID),
+			slog.String("execution_id", result.ExecutionID),
+			slog.String("task_id", result.TaskID),
+			slog.Time("scheduled_at", result.ScheduledAt),
+			slog.Bool("created", result.Created),
+		)
 	}
 }
 

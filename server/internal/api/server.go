@@ -33,6 +33,7 @@ var (
 
 type ControlService interface {
 	CreateTask(context.Context, task.CreateTaskCommand) (*task.TaskRecord, error)
+	CreateSchedule(context.Context, task.CreateScheduleCommand) (*task.ScheduleRecord, error)
 	TriggerManualExecution(context.Context, task.TriggerManualExecutionCommand) (*task.ExecutionRecord, error)
 	GetExecutionDetail(context.Context, string) (*task.ExecutionDetail, error)
 }
@@ -79,6 +80,7 @@ func NewServer(
 	mux.HandleFunc("GET /livez", server.handleLive)
 	mux.HandleFunc("GET /readyz", server.handleReady)
 	mux.Handle("POST /api/v1/tasks", server.authenticate(http.HandlerFunc(server.handleCreateTask)))
+	mux.Handle("POST /api/v1/tasks/{task_id}/schedules", server.authenticate(http.HandlerFunc(server.handleCreateSchedule)))
 	mux.Handle("POST /api/v1/tasks/{task_id}/executions", server.authenticate(http.HandlerFunc(server.handleTriggerExecution)))
 	mux.Handle("GET /api/v1/executions/{execution_id}", server.authenticate(http.HandlerFunc(server.handleGetExecution)))
 
@@ -224,6 +226,51 @@ func (s *Server) handleCreateTask(response http.ResponseWriter, request *http.Re
 		TimeoutSeconds: record.TimeoutSeconds, MaxAttempts: record.MaxAttempts,
 		RetryBackoffSeconds: record.RetryBackoffSeconds, Enabled: record.Enabled,
 		ArchivedAt: record.ArchivedAt, CreatedAt: record.CreatedAt, UpdatedAt: record.UpdatedAt,
+	})
+}
+
+type createScheduleRequest struct {
+	ScheduleType string    `json:"schedule_type"`
+	RunAt        time.Time `json:"run_at"`
+}
+
+type scheduleResponse struct {
+	ID              string     `json:"id"`
+	TaskID          string     `json:"task_id"`
+	ScheduleType    string     `json:"schedule_type"`
+	CronExpression  *string    `json:"cron_expression,omitempty"`
+	RunAt           *time.Time `json:"run_at,omitempty"`
+	Timezone        string     `json:"timezone"`
+	NextRunAt       *time.Time `json:"next_run_at,omitempty"`
+	LastTriggeredAt *time.Time `json:"last_triggered_at,omitempty"`
+	Enabled         bool       `json:"enabled"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+}
+
+func (s *Server) handleCreateSchedule(response http.ResponseWriter, request *http.Request) {
+	var body createScheduleRequest
+	if err := decodeJSONBody(response, request, &body); err != nil {
+		writeAPIError(response, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+
+	record, err := s.service.CreateSchedule(request.Context(), task.CreateScheduleCommand{
+		TaskID:       request.PathValue("task_id"),
+		ScheduleType: body.ScheduleType,
+		RunAt:        body.RunAt,
+	})
+	if err != nil {
+		s.handleServiceError(response, request, err)
+		return
+	}
+
+	writeJSON(response, http.StatusCreated, scheduleResponse{
+		ID: record.ID, TaskID: record.TaskID, ScheduleType: record.ScheduleType,
+		CronExpression: record.CronExpression, RunAt: record.RunAt,
+		Timezone: record.Timezone, NextRunAt: record.NextRunAt,
+		LastTriggeredAt: record.LastTriggeredAt, Enabled: record.Enabled,
+		CreatedAt: record.CreatedAt, UpdatedAt: record.UpdatedAt,
 	})
 }
 

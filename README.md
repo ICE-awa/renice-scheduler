@@ -66,6 +66,22 @@ curl -X POST http://127.0.0.1:8080/api/v1/tasks \
   }'
 ```
 
+为任务创建一次性计划。`run_at` 使用 RFC3339 时间，并且必须晚于当前时间：
+
+```bash
+curl -X POST http://127.0.0.1:8080/api/v1/tasks/<task_id>/schedules \
+  -H "Authorization: Bearer ${ADMIN_API_KEY}" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "schedule_type": "once",
+    "run_at": "2026-07-30T16:00:00+08:00"
+  }'
+```
+
+到达 `run_at` 后，当前 Leader 会从 PostgreSQL 原子领取该计划并生成一条
+`pending` execution。一次性计划随后被关闭；Scheduler 重启或并发扫描不会为
+同一个 `schedule_id + scheduled_at` 重复生成 execution。
+
 使用响应中的 `id`（即 `task_id`）手动触发一次执行。相同的
 `Idempotency-Key` 重复请求
 会返回同一条 execution，而不会重复创建：

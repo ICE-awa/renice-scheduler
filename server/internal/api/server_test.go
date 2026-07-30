@@ -18,15 +18,18 @@ import (
 const testAdminAPIKey = "test-admin-api-key"
 
 type fakeControlService struct {
-	createTaskCommand  task.CreateTaskCommand
-	createTaskResult   *task.TaskRecord
-	createTaskErr      error
-	triggerCommand     task.TriggerManualExecutionCommand
-	triggerResult      *task.ExecutionRecord
-	triggerErr         error
-	executionID        string
-	executionDetail    *task.ExecutionDetail
-	executionDetailErr error
+	createTaskCommand     task.CreateTaskCommand
+	createTaskResult      *task.TaskRecord
+	createTaskErr         error
+	createScheduleCommand task.CreateScheduleCommand
+	createScheduleResult  *task.ScheduleRecord
+	createScheduleErr     error
+	triggerCommand        task.TriggerManualExecutionCommand
+	triggerResult         *task.ExecutionRecord
+	triggerErr            error
+	executionID           string
+	executionDetail       *task.ExecutionDetail
+	executionDetailErr    error
 }
 
 type fakeReadinessChecker struct {
@@ -53,6 +56,14 @@ func (s *fakeControlService) TriggerManualExecution(
 ) (*task.ExecutionRecord, error) {
 	s.triggerCommand = command
 	return s.triggerResult, s.triggerErr
+}
+
+func (s *fakeControlService) CreateSchedule(
+	_ context.Context,
+	command task.CreateScheduleCommand,
+) (*task.ScheduleRecord, error) {
+	s.createScheduleCommand = command
+	return s.createScheduleResult, s.createScheduleErr
 }
 
 func (s *fakeControlService) GetExecutionDetail(
@@ -206,6 +217,46 @@ func TestServerRejectsUnknownTaskFields(t *testing.T) {
 
 	if response.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
+	}
+}
+
+func TestServerCreatesOnceSchedule(t *testing.T) {
+	now := time.Date(2026, time.July, 30, 2, 0, 0, 0, time.UTC)
+	runAt := now.Add(time.Hour)
+	taskID := uuid.NewString()
+	scheduleID := uuid.NewString()
+	service := &fakeControlService{
+		createScheduleResult: &task.ScheduleRecord{
+			ID: scheduleID, TaskID: taskID, ScheduleType: task.ScheduleTypeOnce,
+			RunAt: &runAt, Timezone: "Asia/Shanghai", NextRunAt: &runAt,
+			Enabled: true, CreatedAt: now, UpdatedAt: now,
+		},
+	}
+	server := newTestServer(t, service)
+	response := httptest.NewRecorder()
+	request := authorizedRequest(
+		http.MethodPost,
+		"/api/v1/tasks/"+taskID+"/schedules",
+		[]byte(`{"schedule_type":"once","run_at":"2026-07-30T03:00:00Z"}`),
+	)
+
+	server.Handler().ServeHTTP(response, request)
+
+	if response.Code != http.StatusCreated {
+		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
+	}
+	if service.createScheduleCommand.TaskID != taskID ||
+		service.createScheduleCommand.ScheduleType != task.ScheduleTypeOnce ||
+		!service.createScheduleCommand.RunAt.Equal(runAt) {
+		t.Fatalf("CreateSchedule command = %#v", service.createScheduleCommand)
+	}
+
+	var body scheduleResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatalf("json.Unmarshal(response) error = %v", err)
+	}
+	if body.ID != scheduleID || body.NextRunAt == nil || !body.NextRunAt.Equal(runAt) {
+		t.Fatalf("schedule response = %#v", body)
 	}
 }
 

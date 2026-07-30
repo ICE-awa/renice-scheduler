@@ -9,6 +9,7 @@ import (
 var (
 	ErrTaskNotFound           = errors.New("task not found")
 	ErrExecutionNotFound      = errors.New("execution not found")
+	ErrNoDueSchedule          = errors.New("no due schedule")
 	ErrTaskUnavailable        = errors.New("task is disabled or archived")
 	ErrIdempotencyConflict    = errors.New("idempotency key belongs to another request")
 	ErrNoPendingExecution     = errors.New("no pending execution")
@@ -128,6 +129,11 @@ type ControlRepository interface {
 		input CreateManualExecutionInput,
 	) (*ExecutionRecord, error)
 
+	CreateOnceSchedule(
+		ctx context.Context,
+		input CreateOnceScheduleInput,
+	) (*ScheduleRecord, error)
+
 	GetExecutionDetail(
 		ctx context.Context,
 		executionID string,
@@ -139,6 +145,11 @@ type ExecutionRepository interface {
 		ctx context.Context,
 		input CreateManualExecutionInput,
 	) (*ExecutionRecord, error)
+
+	MaterializeNextDueSchedule(
+		ctx context.Context,
+		input MaterializeNextDueScheduleInput,
+	) (*MaterializedExecution, error)
 
 	ScheduleNextExecution(
 		ctx context.Context,

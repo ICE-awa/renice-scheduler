@@ -68,6 +68,68 @@ RETURNING
 	return record, nil
 }
 
+func (r *TaskRepository) CreateOnceSchedule(
+	ctx context.Context,
+	input CreateOnceScheduleInput,
+) (*ScheduleRecord, error) {
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("failed to begin create schedule transaction: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	var enabled bool
+	var archivedAt *time.Time
+	err = tx.QueryRow(ctx, `
+SELECT enabled, archived_at
+FROM tasks
+WHERE id = $1
+FOR SHARE
+	`, input.TaskID).Scan(&enabled, &archivedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrTaskNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to query task for schedule: %w", err)
+	}
+	if !enabled || archivedAt != nil {
+		return nil, ErrTaskUnavailable
+	}
+
+	record := &ScheduleRecord{}
+	err = tx.QueryRow(ctx, `
+INSERT INTO task_schedules (
+	id, task_id, schedule_type, run_at, next_run_at
+) VALUES (
+	$1, $2, 'once', $3, $3
+)
+RETURNING
+	id, task_id, schedule_type, cron_expression, run_at,
+	timezone, next_run_at, last_triggered_at, enabled,
+	created_at, updated_at
+	`, uuid.NewString(), input.TaskID, input.RunAt).Scan(
+		&record.ID,
+		&record.TaskID,
+		&record.ScheduleType,
+		&record.CronExpression,
+		&record.RunAt,
+		&record.Timezone,
+		&record.NextRunAt,
+		&record.LastTriggeredAt,
+		&record.Enabled,
+		&record.CreatedAt,
+		&record.UpdatedAt,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create once schedule: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("failed to commit create schedule transaction: %w", err)
+	}
+	return record, nil
+}
+
 func (r *TaskRepository) CreateManualExecution(
 	ctx context.Context,
 	input CreateManualExecutionInput,
@@ -86,7 +148,8 @@ SELECT
 	id, task_id, idempotency_key,
 	status, scheduled_at, created_at
 FROM executions
-WHERE idempotency_key = $1
+WHERE trigger_type = 'manual'
+	AND idempotency_key = $1
 `, input.IdempotencyKey).Scan(
 		&execution.ID, &execution.TaskID, &execution.IdempotencyKey,
 		&status, &execution.ScheduledAt, &execution.CreatedAt,
@@ -158,7 +221,7 @@ INSERT INTO executions (
     $1, $2, $3,
     'manual', 'pending', $4, $4,
     $5, $6, $7, $8, $9
-) ON CONFLICT (idempotency_key) DO NOTHING
+) ON CONFLICT (trigger_type, idempotency_key) DO NOTHING
 RETURNING
 	id, task_id, idempotency_key,
 	status, scheduled_at, created_at
@@ -178,7 +241,8 @@ SELECT
 	id, task_id, idempotency_key,
 	status, scheduled_at, created_at
 FROM executions
-WHERE idempotency_key = $1
+WHERE trigger_type = 'manual'
+	AND idempotency_key = $1
 		`, input.IdempotencyKey).Scan(
 			&execution.ID, &execution.TaskID, &execution.IdempotencyKey,
 			&status, &execution.ScheduledAt, &execution.CreatedAt,
@@ -364,6 +428,193 @@ ORDER BY created_at, id
 	}
 
 	return detail, nil
+}
+
+func (r *TaskRepository) MaterializeNextDueSchedule(
+	ctx context.Context,
+	input MaterializeNextDueScheduleInput,
+) (*MaterializedExecution, error) {
+	if input.Now.IsZero() {
+		return nil, ErrInvalidTransitionInput
+	}
+
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("failed to begin schedule materialization transaction: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	var scheduleID string
+	var taskID string
+	var scheduledAt time.Time
+	err = tx.QueryRow(ctx, `
+SELECT id, task_id, next_run_at
+FROM task_schedules
+WHERE schedule_type = 'once'
+	AND enabled = TRUE
+	AND next_run_at <= $1
+ORDER BY next_run_at, id
+FOR UPDATE SKIP LOCKED
+LIMIT 1
+	`, input.Now).Scan(&scheduleID, &taskID, &scheduledAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNoDueSchedule
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to claim due schedule: %w", err)
+	}
+
+	var taskType string
+	var taskPayload []byte
+	var timeoutSeconds int
+	var maxAttempts int
+	var retryBackoffSeconds int
+	var taskEnabled bool
+	var archivedAt *time.Time
+	err = tx.QueryRow(ctx, `
+SELECT
+	task_type, payload, timeout_seconds, max_attempts,
+	retry_backoff_seconds, enabled, archived_at
+FROM tasks
+WHERE id = $1
+FOR SHARE
+	`, taskID).Scan(
+		&taskType,
+		&taskPayload,
+		&timeoutSeconds,
+		&maxAttempts,
+		&retryBackoffSeconds,
+		&taskEnabled,
+		&archivedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		if disableErr := closeClaimedOnceSchedule(ctx, tx, scheduleID, input.Now, false); disableErr != nil {
+			return nil, disableErr
+		}
+		if commitErr := tx.Commit(ctx); commitErr != nil {
+			return nil, fmt.Errorf("failed to commit orphan schedule closure: %w", commitErr)
+		}
+		return nil, fmt.Errorf("schedule %s: %w", scheduleID, ErrTaskNotFound)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to query scheduled task: %w", err)
+	}
+	if !taskEnabled || archivedAt != nil {
+		if err := closeClaimedOnceSchedule(ctx, tx, scheduleID, input.Now, false); err != nil {
+			return nil, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return nil, fmt.Errorf("failed to commit unavailable schedule closure: %w", err)
+		}
+		return nil, fmt.Errorf("schedule %s: %w", scheduleID, ErrTaskUnavailable)
+	}
+
+	result := &MaterializedExecution{
+		ScheduleID:  scheduleID,
+		TaskID:      taskID,
+		ScheduledAt: scheduledAt,
+		Created:     true,
+	}
+	idempotencyKey := fmt.Sprintf(
+		"schedule:%s:%s",
+		scheduleID,
+		scheduledAt.UTC().Format(time.RFC3339Nano),
+	)
+
+	err = tx.QueryRow(ctx, `
+INSERT INTO executions (
+	id, task_id, schedule_id, idempotency_key,
+	trigger_type, status, scheduled_at, next_dispatch_at,
+	task_type, task_payload, timeout_seconds,
+	max_attempts, retry_backoff_seconds
+) VALUES (
+	$1, $2, $3, $4,
+	'scheduled', 'pending', $5, $5,
+	$6, $7, $8,
+	$9, $10
+)
+ON CONFLICT (schedule_id, scheduled_at)
+	WHERE schedule_id IS NOT NULL
+DO NOTHING
+RETURNING id, task_id, created_at
+	`,
+		uuid.NewString(), taskID, scheduleID, idempotencyKey,
+		scheduledAt, taskType, taskPayload, timeoutSeconds,
+		maxAttempts, retryBackoffSeconds,
+	).Scan(&result.ExecutionID, &result.TaskID, &result.CreatedAt)
+
+	if errors.Is(err, pgx.ErrNoRows) {
+		result.Created = false
+		err = tx.QueryRow(ctx, `
+SELECT id, task_id, created_at
+FROM executions
+WHERE schedule_id = $1
+	AND scheduled_at = $2
+		`, scheduleID, scheduledAt).Scan(
+			&result.ExecutionID,
+			&result.TaskID,
+			&result.CreatedAt,
+		)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to materialize scheduled execution: %w", err)
+	}
+	if result.TaskID != taskID {
+		return nil, ErrExecutionStateConflict
+	}
+
+	if result.Created {
+		_, err = tx.Exec(ctx, `
+INSERT INTO execution_events (
+	execution_id, entity_type, event_type, from_status, to_status,
+	actor_type, actor_id, message,
+	metadata
+) VALUES (
+	$1, 'execution', 'execution_created', NULL, 'pending',
+	'scheduler', NULLIF($2, ''), 'scheduled execution materialized',
+	jsonb_build_object('schedule_id', $3::text)
+)
+		`, result.ExecutionID, input.ActorID, scheduleID)
+		if err != nil {
+			return nil, fmt.Errorf("failed to insert scheduled execution event: %w", err)
+		}
+	}
+
+	if err := closeClaimedOnceSchedule(ctx, tx, scheduleID, input.Now, true); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("failed to commit schedule materialization: %w", err)
+	}
+
+	return result, nil
+}
+
+func closeClaimedOnceSchedule(
+	ctx context.Context,
+	tx pgx.Tx,
+	scheduleID string,
+	closedAt time.Time,
+	triggered bool,
+) error {
+	tag, err := tx.Exec(ctx, `
+UPDATE task_schedules
+SET
+	enabled = FALSE,
+	next_run_at = NULL,
+	last_triggered_at = CASE WHEN $3 THEN $2 ELSE last_triggered_at END,
+	updated_at = $2
+WHERE id = $1
+	AND schedule_type = 'once'
+	AND enabled = TRUE
+	`, scheduleID, closedAt, triggered)
+	if err != nil {
+		return fmt.Errorf("failed to close once schedule: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrExecutionStateConflict
+	}
+	return nil
 }
 
 func (r *TaskRepository) ScheduleNextExecution(

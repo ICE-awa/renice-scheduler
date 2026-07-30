@@ -14,6 +14,9 @@ type fakeControlRepository struct {
 	createTaskInput       CreateTaskInput
 	createTaskResult      *TaskRecord
 	createTaskErr         error
+	createScheduleInput   CreateOnceScheduleInput
+	createScheduleResult  *ScheduleRecord
+	createScheduleErr     error
 	createExecutionInput  CreateManualExecutionInput
 	createExecutionResult *ExecutionRecord
 	createExecutionErr    error
@@ -36,6 +39,14 @@ func (r *fakeControlRepository) CreateManualExecution(
 ) (*ExecutionRecord, error) {
 	r.createExecutionInput = input
 	return r.createExecutionResult, r.createExecutionErr
+}
+
+func (r *fakeControlRepository) CreateOnceSchedule(
+	_ context.Context,
+	input CreateOnceScheduleInput,
+) (*ScheduleRecord, error) {
+	r.createScheduleInput = input
+	return r.createScheduleResult, r.createScheduleErr
 }
 
 func (r *fakeControlRepository) GetExecutionDetail(
@@ -124,5 +135,79 @@ func TestServiceTriggerManualExecutionUsesStableControlActor(t *testing.T) {
 	}
 	if !input.ScheduledAt.Equal(now.UTC()) || input.ScheduledAt.Location() != time.UTC {
 		t.Fatalf("ScheduledAt = %v, want UTC %v", input.ScheduledAt, now.UTC())
+	}
+}
+
+func TestServiceCreateScheduleNormalizesOnceSchedule(t *testing.T) {
+	now := time.Date(2026, time.July, 30, 10, 0, 0, 0, time.FixedZone("CST", 8*60*60))
+	runAt := now.Add(time.Hour)
+	taskID := uuid.NewString()
+	repo := &fakeControlRepository{
+		createScheduleResult: &ScheduleRecord{ID: uuid.NewString()},
+	}
+	service := NewService(repo)
+	service.now = func() time.Time { return now }
+
+	record, err := service.CreateSchedule(context.Background(), CreateScheduleCommand{
+		TaskID:       taskID,
+		ScheduleType: " ONCE ",
+		RunAt:        runAt,
+	})
+	if err != nil {
+		t.Fatalf("CreateSchedule() error = %v", err)
+	}
+	if record != repo.createScheduleResult {
+		t.Fatal("CreateSchedule() did not return repository result")
+	}
+	if repo.createScheduleInput.TaskID != taskID {
+		t.Fatalf("TaskID = %q, want %q", repo.createScheduleInput.TaskID, taskID)
+	}
+	if !repo.createScheduleInput.RunAt.Equal(runAt.UTC()) ||
+		repo.createScheduleInput.RunAt.Location() != time.UTC {
+		t.Fatalf("RunAt = %v, want UTC %v", repo.createScheduleInput.RunAt, runAt.UTC())
+	}
+}
+
+func TestServiceCreateScheduleRejectsInvalidInput(t *testing.T) {
+	now := time.Date(2026, time.July, 30, 2, 0, 0, 0, time.UTC)
+	taskID := uuid.NewString()
+	testCases := []struct {
+		name    string
+		command CreateScheduleCommand
+	}{
+		{
+			name: "invalid task ID",
+			command: CreateScheduleCommand{
+				TaskID: "not-a-uuid", ScheduleType: ScheduleTypeOnce, RunAt: now.Add(time.Hour),
+			},
+		},
+		{
+			name: "unsupported schedule type",
+			command: CreateScheduleCommand{
+				TaskID: taskID, ScheduleType: "cron", RunAt: now.Add(time.Hour),
+			},
+		},
+		{
+			name: "past run time",
+			command: CreateScheduleCommand{
+				TaskID: taskID, ScheduleType: ScheduleTypeOnce, RunAt: now,
+			},
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			repo := &fakeControlRepository{}
+			service := NewService(repo)
+			service.now = func() time.Time { return now }
+
+			_, err := service.CreateSchedule(context.Background(), testCase.command)
+			if !errors.Is(err, ErrInvalidControlInput) {
+				t.Fatalf("CreateSchedule() error = %v, want ErrInvalidControlInput", err)
+			}
+			if repo.createScheduleInput.TaskID != "" {
+				t.Fatal("repository was called for invalid schedule")
+			}
+		})
 	}
 }

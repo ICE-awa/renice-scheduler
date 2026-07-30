@@ -56,33 +56,38 @@ func (f *fakeWorkerStream) Recv() (
 type fakeExecutionRepository struct {
 	mu sync.Mutex
 
-	scheduled   *task.ScheduledExecution
-	scheduleErr error
-	markErr     error
-	finalizeErr error
-	recoverErr  error
+	scheduled      *task.ScheduledExecution
+	scheduleErr    error
+	markErr        error
+	finalizeErr    error
+	recoverErr     error
+	materializeErr error
 
-	finalizeResult    *task.FinalizeExecutionAttemptResult
-	returnNilFinalize bool
-	recoverResults    []*task.RecoveryResult
+	finalizeResult     *task.FinalizeExecutionAttemptResult
+	returnNilFinalize  bool
+	recoverResults     []*task.RecoveryResult
+	materializeResults []*task.MaterializedExecution
 
-	scheduleInputs []task.ScheduleNextExecutionInput
-	markInputs     []task.MarkExecutionRunningInput
-	finalizeInputs []task.FinalizeExecutionAttemptInput
-	recoverInputs  []task.RecoverExpiredAttemptInput
+	scheduleInputs    []task.ScheduleNextExecutionInput
+	markInputs        []task.MarkExecutionRunningInput
+	finalizeInputs    []task.FinalizeExecutionAttemptInput
+	recoverInputs     []task.RecoverExpiredAttemptInput
+	materializeInputs []task.MaterializeNextDueScheduleInput
 
-	markStarted     chan struct{}
-	markGate        <-chan struct{}
-	finalizeStarted chan struct{}
-	finalizeGate    <-chan struct{}
-	recoverStarted  chan struct{}
+	markStarted        chan struct{}
+	markGate           <-chan struct{}
+	finalizeStarted    chan struct{}
+	finalizeGate       <-chan struct{}
+	recoverStarted     chan struct{}
+	materializeStarted chan struct{}
 }
 
 type fakeRepositorySnapshot struct {
-	scheduleInputs []task.ScheduleNextExecutionInput
-	markInputs     []task.MarkExecutionRunningInput
-	finalizeInputs []task.FinalizeExecutionAttemptInput
-	recoverInputs  []task.RecoverExpiredAttemptInput
+	scheduleInputs    []task.ScheduleNextExecutionInput
+	markInputs        []task.MarkExecutionRunningInput
+	finalizeInputs    []task.FinalizeExecutionAttemptInput
+	recoverInputs     []task.RecoverExpiredAttemptInput
+	materializeInputs []task.MaterializeNextDueScheduleInput
 }
 
 func (r *fakeExecutionRepository) CreateManualExecution(
@@ -90,6 +95,31 @@ func (r *fakeExecutionRepository) CreateManualExecution(
 	_ task.CreateManualExecutionInput,
 ) (*task.ExecutionRecord, error) {
 	return nil, errors.New("unexpected CreateManualExecution call")
+}
+
+func (r *fakeExecutionRepository) MaterializeNextDueSchedule(
+	_ context.Context,
+	input task.MaterializeNextDueScheduleInput,
+) (*task.MaterializedExecution, error) {
+	r.mu.Lock()
+	r.materializeInputs = append(r.materializeInputs, input)
+	started := r.materializeStarted
+
+	if len(r.materializeResults) > 0 {
+		result := *r.materializeResults[0]
+		r.materializeResults = r.materializeResults[1:]
+		r.mu.Unlock()
+		notifyTestChannel(started)
+		return &result, nil
+	}
+
+	err := r.materializeErr
+	r.mu.Unlock()
+	notifyTestChannel(started)
+	if err != nil {
+		return nil, err
+	}
+	return nil, task.ErrNoDueSchedule
 }
 
 func (r *fakeExecutionRepository) ScheduleNextExecution(
@@ -245,6 +275,10 @@ func (r *fakeExecutionRepository) snapshot() fakeRepositorySnapshot {
 		recoverInputs: append(
 			[]task.RecoverExpiredAttemptInput(nil),
 			r.recoverInputs...,
+		),
+		materializeInputs: append(
+			[]task.MaterializeNextDueScheduleInput(nil),
+			r.materializeInputs...,
 		),
 	}
 }
