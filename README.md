@@ -15,6 +15,10 @@ kubectl rollout status deployment/cnpg-controller-manager -n cnpg-system --timeo
 # 2. 创建业务 Namespace 和 PostgreSQL Cluster
 kubectl apply -f deploy/base/namespace.yaml
 kubectl apply -f deploy/base/configmap.yaml
+# 控制 API Key 不提交到 Git。请替换下面的示例值。
+kubectl create secret generic renice-scheduler-admin \
+  -n renice-scheduler \
+  --from-literal=ADMIN_API_KEY='replace-with-a-random-secret'
 kubectl apply -f deploy/base/postgres.yaml
 kubectl wait --for=condition=Ready cluster/renice-scheduler-postgres -n renice-scheduler --timeout=300s
 
@@ -28,6 +32,55 @@ kubectl logs -n renice-scheduler job/renice-scheduler-migrate
 kubectl apply -k deploy/overlays/dev
 kubectl rollout status deployment/renice-scheduler-scheduler -n renice-scheduler
 kubectl rollout status deployment/renice-scheduler-worker -n renice-scheduler
+```
+
+`deploy/base/secret.example.yaml` 只说明 Secret 的字段结构，不在
+`kustomization.yaml` 中自动部署，也不应写入真实密钥。
+
+## 最小控制 API
+
+控制 API 运行在 Scheduler Pod 的 `8080` 端口。每个 Scheduler 副本都能处理
+API 请求，但只有 etcd 选出的 Leader 会执行调度循环。开发环境可先转发端口：
+
+```bash
+kubectl port-forward -n renice-scheduler service/renice-scheduler-api 8080:8080
+export ADMIN_API_KEY='replace-with-a-random-secret'
+```
+
+创建一个 HTTP 任务：
+
+```bash
+curl -X POST http://127.0.0.1:8080/api/v1/tasks \
+  -H "Authorization: Bearer ${ADMIN_API_KEY}" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "name": "example health check",
+    "task_type": "http",
+    "payload": {
+      "url": "https://example.com/",
+      "method": "GET"
+    },
+    "timeout_seconds": 30,
+    "max_attempts": 3,
+    "retry_backoff_seconds": 5
+  }'
+```
+
+使用响应中的 `id`（即 `task_id`）手动触发一次执行。相同的
+`Idempotency-Key` 重复请求
+会返回同一条 execution，而不会重复创建：
+
+```bash
+curl -X POST http://127.0.0.1:8080/api/v1/tasks/<task_id>/executions \
+  -H "Authorization: Bearer ${ADMIN_API_KEY}" \
+  -H 'Idempotency-Key: manual-demo-001'
+```
+
+使用触发响应中的 `id`（即 `execution_id`）查询 execution、attempt 和审计事件时间线：
+
+```bash
+curl http://127.0.0.1:8080/api/v1/executions/<execution_id> \
+  -H "Authorization: Bearer ${ADMIN_API_KEY}"
 ```
 
 如需使用 Argo CD 部署，则需要先创建 namespace 并下载 ArgoCD

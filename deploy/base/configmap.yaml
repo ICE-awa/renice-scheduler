@@ -5,4 +5,5 @@ metadata:
   namespace: renice-scheduler
 data:
   SERVER_MODE: "dev"
+  SERVER_HTTP_ADDR: ":8080"
   ETCD_ENDPOINTS: "http://renice-scheduler-etcd:2379"

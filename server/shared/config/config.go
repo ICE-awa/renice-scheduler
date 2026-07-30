@@ -14,7 +14,9 @@ type Config struct {
 }
 
 type ServerConfig struct {
-	Mode string `mapstructure:"mode"`
+	Mode        string `mapstructure:"mode"`
+	HTTPAddr    string `mapstructure:"http_addr"`
+	AdminAPIKey string `mapstructure:"admin_api_key"`
 }
 
 type EtcdConfig struct {
@@ -33,8 +35,11 @@ type DatabaseConfig struct {
 func Load() (*Config, error) {
 	v := viper.New()
 	v.AutomaticEnv()
+	v.SetDefault("server.http_addr", ":8080")
 
 	_ = v.BindEnv("server.mode", "SERVER_MODE")
+	_ = v.BindEnv("server.http_addr", "SERVER_HTTP_ADDR")
+	_ = v.BindEnv("server.admin_api_key", "ADMIN_API_KEY")
 	_ = v.BindEnv("etcd.endpoints", "ETCD_ENDPOINTS")
 	_ = v.BindEnv("pod.name", "POD_NAME")
 	_ = v.BindEnv("pod.ip", "POD_IP")

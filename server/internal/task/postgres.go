@@ -19,6 +19,55 @@ func NewTaskRepository(pool *pgxpool.Pool) *TaskRepository {
 	return &TaskRepository{pool}
 }
 
+func (r *TaskRepository) CreateTask(
+	ctx context.Context,
+	input CreateTaskInput,
+) (*TaskRecord, error) {
+	record := &TaskRecord{}
+
+	err := r.pool.QueryRow(ctx, `
+INSERT INTO tasks (
+	id, name, description, task_type, payload,
+	timeout_seconds, max_attempts, retry_backoff_seconds, enabled
+) VALUES (
+	$1, $2, $3, $4, $5::jsonb,
+	$6, $7, $8, $9
+)
+RETURNING
+	id, name, description, task_type, payload,
+	timeout_seconds, max_attempts, retry_backoff_seconds,
+	enabled, archived_at, created_at, updated_at
+	`,
+		uuid.NewString(),
+		input.Name,
+		input.Description,
+		input.TaskType,
+		input.Payload,
+		input.TimeoutSeconds,
+		input.MaxAttempts,
+		input.RetryBackoffSeconds,
+		input.Enabled,
+	).Scan(
+		&record.ID,
+		&record.Name,
+		&record.Description,
+		&record.TaskType,
+		&record.Payload,
+		&record.TimeoutSeconds,
+		&record.MaxAttempts,
+		&record.RetryBackoffSeconds,
+		&record.Enabled,
+		&record.ArchivedAt,
+		&record.CreatedAt,
+		&record.UpdatedAt,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create task: %w", err)
+	}
+
+	return record, nil
+}
+
 func (r *TaskRepository) CreateManualExecution(
 	ctx context.Context,
 	input CreateManualExecutionInput,
@@ -29,7 +78,36 @@ func (r *TaskRepository) CreateManualExecution(
 	}
 	defer tx.Rollback(ctx)
 
-	// 通过 Input 的 taskID 查询任务是否存在/是否已经 Archived/是否 disabled
+	// 幂等重放返回第一次请求的结果，不再受任务后续禁用或归档影响。
+	execution := &ExecutionRecord{}
+	var status string
+	err = tx.QueryRow(ctx, `
+SELECT
+	id, task_id, idempotency_key,
+	status, scheduled_at, created_at
+FROM executions
+WHERE idempotency_key = $1
+`, input.IdempotencyKey).Scan(
+		&execution.ID, &execution.TaskID, &execution.IdempotencyKey,
+		&status, &execution.ScheduledAt, &execution.CreatedAt,
+	)
+	if err == nil {
+		if execution.TaskID != input.TaskID {
+			return nil, ErrIdempotencyConflict
+		}
+
+		execution.Status = Status(status)
+		execution.Created = false
+		if err := tx.Commit(ctx); err != nil {
+			return nil, fmt.Errorf("failed to commit transaction: %w", err)
+		}
+		return execution, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return nil, fmt.Errorf("failed to query existing execution: %w", err)
+	}
+
+	// 只有首次创建 execution 时，才检查任务是否存在且当前可用。
 	var taskType string
 	var payload []byte
 	var timeoutSeconds int
@@ -69,9 +147,6 @@ FOR SHARE
 		return nil, ErrTaskUnavailable
 	}
 
-	// 写入 execution 表
-	execution := &ExecutionRecord{}
-	var status string
 	created := true
 
 	err = tx.QueryRow(ctx, `
@@ -94,7 +169,7 @@ RETURNING
 		&status, &execution.ScheduledAt, &execution.CreatedAt,
 	)
 
-	// 相同幂等键的 execution 已经成功创建过，则读取数据库中已有的结果
+	// 并发请求可能同时在前置查询中未命中；冲突方在这里读取胜出方的结果。
 	if errors.Is(err, pgx.ErrNoRows) {
 		created = false
 
@@ -114,6 +189,7 @@ WHERE idempotency_key = $1
 	}
 
 	execution.Status = Status(status)
+	execution.Created = created
 
 	// 如果已经被其他 Task 占用，则不能把别人的 execution 错误的返回
 	if execution.TaskID != input.TaskID {
@@ -141,6 +217,153 @@ INSERT INTO execution_events(
 	}
 
 	return execution, nil
+}
+
+func (r *TaskRepository) GetExecutionDetail(
+	ctx context.Context,
+	executionID string,
+) (*ExecutionDetail, error) {
+	// REPEATABLE READ 会让 execution、attempts 和 events 三次查询共享同一快照，
+	// 避免查询过程中 Worker 恰好更新状态而返回一条互相矛盾的时间线。
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{
+		IsoLevel:   pgx.RepeatableRead,
+		AccessMode: pgx.ReadOnly,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to begin execution detail transaction: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	detail := &ExecutionDetail{}
+	var status string
+
+	err = tx.QueryRow(ctx, `
+SELECT
+	id, task_id, schedule_id, idempotency_key, trigger_type, status,
+	scheduled_at, next_dispatch_at, task_type,
+	timeout_seconds, max_attempts, retry_backoff_seconds,
+	started_at, finished_at, created_at, updated_at
+FROM executions
+WHERE id = $1
+	`, executionID).Scan(
+		&detail.ID,
+		&detail.TaskID,
+		&detail.ScheduleID,
+		&detail.IdempotencyKey,
+		&detail.TriggerType,
+		&status,
+		&detail.ScheduledAt,
+		&detail.NextDispatchAt,
+		&detail.TaskType,
+		&detail.TimeoutSeconds,
+		&detail.MaxAttempts,
+		&detail.RetryBackoffSeconds,
+		&detail.StartedAt,
+		&detail.FinishedAt,
+		&detail.CreatedAt,
+		&detail.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrExecutionNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to query execution detail: %w", err)
+	}
+	detail.Status = Status(status)
+
+	attemptRows, err := tx.Query(ctx, `
+SELECT
+	id, execution_id, attempt_no, worker_id, status, fencing_token,
+	ack_deadline_at, deadline_at, started_at, finished_at,
+	output, error_message, created_at, updated_at
+FROM execution_attempts
+WHERE execution_id = $1
+ORDER BY attempt_no
+	`, executionID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query execution attempts: %w", err)
+	}
+
+	for attemptRows.Next() {
+		var attempt ExecutionAttemptRecord
+		var attemptStatus string
+
+		if err := attemptRows.Scan(
+			&attempt.ID,
+			&attempt.ExecutionID,
+			&attempt.AttemptNo,
+			&attempt.WorkerID,
+			&attemptStatus,
+			&attempt.FencingToken,
+			&attempt.AckDeadlineAt,
+			&attempt.DeadlineAt,
+			&attempt.StartedAt,
+			&attempt.FinishedAt,
+			&attempt.Output,
+			&attempt.ErrorMessage,
+			&attempt.CreatedAt,
+			&attempt.UpdatedAt,
+		); err != nil {
+			attemptRows.Close()
+			return nil, fmt.Errorf("failed to scan execution attempt: %w", err)
+		}
+
+		attempt.Status = AttemptStatus(attemptStatus)
+		detail.Attempts = append(detail.Attempts, attempt)
+	}
+	if err := attemptRows.Err(); err != nil {
+		attemptRows.Close()
+		return nil, fmt.Errorf("failed to iterate execution attempts: %w", err)
+	}
+	attemptRows.Close()
+
+	eventRows, err := tx.Query(ctx, `
+SELECT
+	id, execution_id, attempt_id, entity_type, event_type,
+	from_status, to_status, actor_type, actor_id, message,
+	metadata, created_at
+FROM execution_events
+WHERE execution_id = $1
+ORDER BY created_at, id
+	`, executionID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query execution events: %w", err)
+	}
+
+	for eventRows.Next() {
+		var event ExecutionEventRecord
+
+		if err := eventRows.Scan(
+			&event.ID,
+			&event.ExecutionID,
+			&event.AttemptID,
+			&event.EntityType,
+			&event.EventType,
+			&event.FromStatus,
+			&event.ToStatus,
+			&event.ActorType,
+			&event.ActorID,
+			&event.Message,
+			&event.Metadata,
+			&event.CreatedAt,
+		); err != nil {
+			eventRows.Close()
+			return nil, fmt.Errorf("failed to scan execution event: %w", err)
+		}
+
+		detail.Events = append(detail.Events, event)
+	}
+	if err := eventRows.Err(); err != nil {
+		eventRows.Close()
+		return nil, fmt.Errorf("failed to iterate execution events: %w", err)
+	}
+	eventRows.Close()
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("failed to commit execution detail transaction: %w", err)
+	}
+
+	return detail, nil
 }
 
 func (r *TaskRepository) ScheduleNextExecution(
