@@ -1,0 +1,777 @@
+package task
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type TaskRepository struct {
+	pool *pgxpool.Pool
+}
+
+func NewTaskRepository(pool *pgxpool.Pool) *TaskRepository {
+	return &TaskRepository{pool}
+}
+
+func (r *TaskRepository) CreateManualExecution(
+	ctx context.Context,
+	input CreateManualExecutionInput,
+) (*ExecutionRecord, error) {
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	// 通过 Input 的 taskID 查询任务是否存在/是否已经 Archived/是否 disabled
+	var taskType string
+	var payload []byte
+	var timeoutSeconds int
+	var maxAttempts int
+	var retryBackoffSeconds int
+	var enabled bool
+	var archivedAt *time.Time
+
+	err = tx.QueryRow(ctx, `
+SELECT
+	task_type,
+	payload,
+	timeout_seconds,
+	max_attempts,
+	retry_backoff_seconds,
+	enabled,
+	archived_at
+FROM tasks
+WHERE id = $1
+FOR SHARE
+`, input.TaskID).Scan(
+		&taskType,
+		&payload,
+		&timeoutSeconds,
+		&maxAttempts,
+		&retryBackoffSeconds,
+		&enabled,
+		&archivedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrTaskNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to query: %w", err)
+	}
+	if !enabled || archivedAt != nil {
+		return nil, ErrTaskUnavailable
+	}
+
+	// 写入 execution 表
+	execution := &ExecutionRecord{}
+	var status string
+	created := true
+
+	err = tx.QueryRow(ctx, `
+INSERT INTO executions (
+    id, task_id, idempotency_key, 
+    trigger_type, status, scheduled_at, next_dispatch_at,
+    task_type, task_payload, timeout_seconds, max_attempts, retry_backoff_seconds
+) VALUES (
+    $1, $2, $3,
+    'manual', 'pending', $4, $4,
+    $5, $6, $7, $8, $9
+) ON CONFLICT (idempotency_key) DO NOTHING
+RETURNING
+	id, task_id, idempotency_key,
+	status, scheduled_at, created_at
+	`,
+		uuid.NewString(), input.TaskID, input.IdempotencyKey, input.ScheduledAt,
+		taskType, payload, timeoutSeconds, maxAttempts, retryBackoffSeconds).Scan(
+		&execution.ID, &execution.TaskID, &execution.IdempotencyKey,
+		&status, &execution.ScheduledAt, &execution.CreatedAt,
+	)
+
+	// 相同幂等键的 execution 已经成功创建过，则读取数据库中已有的结果
+	if errors.Is(err, pgx.ErrNoRows) {
+		created = false
+
+		err = tx.QueryRow(ctx, `
+SELECT
+	id, task_id, idempotency_key,
+	status, scheduled_at, created_at
+FROM executions
+WHERE idempotency_key = $1
+		`, input.IdempotencyKey).Scan(
+			&execution.ID, &execution.TaskID, &execution.IdempotencyKey,
+			&status, &execution.ScheduledAt, &execution.CreatedAt,
+		)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to query: %w", err)
+	}
+
+	execution.Status = Status(status)
+
+	// 如果已经被其他 Task 占用，则不能把别人的 execution 错误的返回
+	if execution.TaskID != input.TaskID {
+		return nil, ErrIdempotencyConflict
+	}
+
+	// 如果是新创建的 execution，则记录 execution events
+	if created {
+		_, err = tx.Exec(ctx, `
+INSERT INTO execution_events(
+	execution_id, entity_type, event_type, from_status, to_status,
+	actor_type, actor_id, message
+) VALUES (
+    $1, 'execution', 'execution_created', NULL, 'pending',
+	'api', NULLIF($2, ''), 'manual execution created'
+)
+		`, execution.ID, input.ActorID)
+		if err != nil {
+			return nil, fmt.Errorf("failed to insert execution event: %w", err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("failed to commit transaction: %w", err)
+	}
+
+	return execution, nil
+}
+
+func (r *TaskRepository) ScheduleNextExecution(
+	ctx context.Context,
+	input ScheduleNextExecutionInput,
+) (*ScheduledExecution, error) {
+	if input.Now.IsZero() ||
+		!input.AckDeadlineAt.After(input.Now) {
+		return nil, ErrInvalidTransitionInput
+	}
+
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	execution := &ScheduledExecution{}
+	var status string
+
+	// 查询现有的已到达 scheduled_at 但还未 scheduled 的任务
+	err = tx.QueryRow(ctx, `
+WITH candidate AS (
+	SELECT id
+	FROM executions
+    WHERE status = 'pending'
+      AND next_dispatch_at <= $1
+	ORDER BY next_dispatch_at, id
+	FOR UPDATE SKIP LOCKED
+	LIMIT 1
+)
+UPDATE executions AS e
+SET
+	status = 'scheduled',
+	updated_at = $1
+FROM candidate
+WHERE e.id = candidate.id
+RETURNING
+	e.id, e.task_id, e.status, e.scheduled_at,
+	e.task_type, e.task_payload, e.timeout_seconds,
+	e.max_attempts, e.retry_backoff_seconds
+	`, input.Now).Scan(
+		&execution.ID, &execution.TaskID, &status, &execution.ScheduledAt,
+		&execution.TaskType, &execution.TaskPayload, &execution.TimeoutSeconds,
+		&execution.MaxAttempts, &execution.RetryBackoffSeconds,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNoPendingExecution
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to schedule execution: %w", err)
+	}
+
+	execution.Status = Status(status)
+	attemptID := uuid.NewString()
+	var attemptStatus string
+
+	err = tx.QueryRow(ctx, `
+INSERT INTO execution_attempts (
+	id, execution_id, attempt_no, status, ack_deadline_at
+)
+SELECT $1, $2, (COALESCE(MAX(attempt_no), 0) + 1)::smallint, 'scheduled', $3
+FROM execution_attempts
+WHERE execution_id = $2
+RETURNING id, attempt_no, status, fencing_token, ack_deadline_at, created_at
+	`, attemptID, execution.ID, input.AckDeadlineAt).Scan(
+		&execution.Attempt.ID,
+		&execution.Attempt.Number,
+		&attemptStatus,
+		&execution.Attempt.FencingToken,
+		&execution.Attempt.AckDeadlineAt,
+		&execution.Attempt.CreatedAt,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to schedule execution attempt: %w", err)
+	}
+	execution.Attempt.Status = AttemptStatus(attemptStatus)
+
+	// 加入审计日志中
+	_, err = tx.Exec(ctx, `
+INSERT INTO execution_events(
+	execution_id, attempt_id, entity_type, event_type, from_status, to_status,
+	actor_type, actor_id, message
+) VALUES
+(
+	$1, NULL, 'execution', 'execution_scheduled', 'pending', 'scheduled',
+	'scheduler', NULLIF($3, ''), 'execution scheduled for dispatch'
+),
+(
+	$1, $2, 'attempt', 'attempt_created', NULL, 'scheduled',
+	'scheduler', NULLIF($3, ''), 'execution attempt created'
+)
+	`, execution.ID, execution.Attempt.ID, input.ActorID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to insert execution event: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("failed to commit transaction: %w", err)
+	}
+
+	return execution, nil
+}
+
+func (r *TaskRepository) MarkExecutionRunning(
+	ctx context.Context,
+	input MarkExecutionRunningInput,
+) error {
+	if input.ExecutionID == "" ||
+		input.AttemptID == "" ||
+		input.FencingToken <= 0 ||
+		input.WorkerID == "" ||
+		input.StartedAt.IsZero() ||
+		!input.DeadlineAt.After(input.StartedAt) {
+		return ErrInvalidTransitionInput
+	}
+
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	tag, err := tx.Exec(ctx, `
+UPDATE execution_attempts
+SET
+    status = 'running',
+    worker_id = $4,
+    started_at = $5,
+	deadline_at = $6,
+	updated_at = $5
+WHERE id = $2
+	AND execution_id = $1
+	AND fencing_token = $3
+	AND status = 'scheduled'
+	AND ack_deadline_at > $5
+	`, input.ExecutionID, input.AttemptID, input.FencingToken,
+		input.WorkerID, input.StartedAt, input.DeadlineAt)
+	if err != nil {
+		return fmt.Errorf("failed to mark attempt running: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrAttemptStateConflict
+	}
+
+	tag, err = tx.Exec(ctx, `
+UPDATE executions
+SET
+    status = 'running',
+    started_at = COALESCE(started_at, $2),
+    updated_at = $2
+WHERE id = $1
+	AND status = 'scheduled'
+	`, input.ExecutionID, input.StartedAt)
+	if err != nil {
+		return fmt.Errorf("failed to mark execution running: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrExecutionStateConflict
+	}
+
+	_, err = tx.Exec(ctx, `
+INSERT INTO execution_events (
+	execution_id, attempt_id, entity_type, event_type,
+    from_status, to_status, actor_type, actor_id, message
+) VALUES
+(
+	$1, NULL, 'execution', 'execution_started',
+	'scheduled', 'running', 'scheduler', NULLIF($3, ''), 'execution accepted by worker'
+),
+(
+	$1, $2, 'attempt', 'attempt_started',
+	'scheduled', 'running', 'scheduler', NULLIF($3, ''), 'execution attempt accepted by worker'
+)
+	`, input.ExecutionID, input.AttemptID, input.ActorID)
+	if err != nil {
+		return fmt.Errorf("failed to insert running events: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("failed to commit transaction: %w", err)
+	}
+	return nil
+}
+
+func (r *TaskRepository) FinalizeExecutionAttempt(
+	ctx context.Context,
+	input FinalizeExecutionAttemptInput,
+) (*FinalizeExecutionAttemptResult, error) {
+	if input.ExecutionID == "" ||
+		input.AttemptID == "" ||
+		input.FencingToken <= 0 ||
+		input.WorkerID == "" ||
+		input.FinishedAt.IsZero() {
+		return nil, ErrInvalidTransitionInput
+	}
+	if input.Retryable &&
+		input.Status != StatusFailed &&
+		input.Status != StatusTimeout {
+		return nil, ErrInvalidTransitionInput
+	}
+
+	attemptTo, err := terminalAttemptStatus(input.Status)
+	if err != nil {
+		return nil, err
+	}
+
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	var (
+		attemptNo          int
+		attemptFrom        string
+		executionFrom      string
+		maxAttempts        int
+		retryBackoffSecond int
+	)
+
+	err = tx.QueryRow(ctx, `
+SELECT
+	a.attempt_no,
+	a.status,
+	e.status,
+	e.max_attempts,
+	e.retry_backoff_seconds
+FROM execution_attempts AS a
+JOIN executions AS e
+	ON e.id = a.execution_id
+WHERE a.id = $2
+  AND a.execution_id = $1
+  AND a.fencing_token = $3
+  AND a.worker_id = $4
+FOR UPDATE OF a, e
+	`,
+		input.ExecutionID,
+		input.AttemptID,
+		input.FencingToken,
+		input.WorkerID,
+	).Scan(
+		&attemptNo,
+		&attemptFrom,
+		&executionFrom,
+		&maxAttempts,
+		&retryBackoffSecond,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrAttemptStateConflict
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to lock execution completion state: %w", err)
+	}
+
+	if AttemptStatus(attemptFrom) != AttemptStatusRunning {
+		return nil, ErrAttemptStateConflict
+	}
+	if Status(executionFrom) != StatusRunning {
+		return nil, ErrExecutionStateConflict
+	}
+
+	willRetry := shouldRetryWorkerResult(
+		input.Status,
+		input.Retryable,
+		attemptNo,
+		maxAttempts,
+	)
+
+	executionTo := input.Status
+
+	var nextDispatchAt *time.Time
+
+	executionEventType := "execution_finished"
+	executionEventMessage := "worker reported a terminal execution result"
+
+	if willRetry {
+		executionTo = StatusPending
+
+		next := input.FinishedAt.Add(
+			time.Duration(retryBackoffSecond) * time.Second,
+		)
+		nextDispatchAt = &next
+
+		executionEventType = "execution_retry_scheduled"
+		executionEventMessage =
+			"worker reported retryable result; retry scheduled"
+	} else if input.Retryable &&
+		(input.Status == StatusFailed ||
+			input.Status == StatusTimeout) {
+		executionEventMessage =
+			"worker reported retryable result; retry budget exhausted"
+	} else if input.Status == StatusFailed ||
+		input.Status == StatusTimeout {
+		executionEventMessage =
+			"worker reported permanent execution failure"
+	}
+
+	tag, err := tx.Exec(ctx, `
+UPDATE execution_attempts
+SET
+	status = $5,
+	output = $6,
+	error_message = NULLIF($7, ''),
+	finished_at = $8,
+	updated_at = $8
+WHERE id = $2
+  AND execution_id = $1
+  AND fencing_token = $3
+  AND worker_id = $4
+  AND status = 'running'
+	`,
+		input.ExecutionID,
+		input.AttemptID,
+		input.FencingToken,
+		input.WorkerID,
+		string(attemptTo),
+		input.Output,
+		input.ErrorMessage,
+		input.FinishedAt,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to complete execution attempt: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return nil, ErrAttemptStateConflict
+	}
+
+	tag, err = tx.Exec(ctx, `
+UPDATE executions
+SET
+	status = $2,
+	next_dispatch_at = COALESCE($3::timestamptz, next_dispatch_at),
+	finished_at = CASE
+		WHEN $4::boolean THEN NULL::timestamptz
+		ELSE $5::timestamptz
+	END,
+	updated_at = $5::timestamptz
+WHERE id = $1
+  AND status = 'running'
+	`,
+		input.ExecutionID,
+		string(executionTo),
+		nextDispatchAt,
+		willRetry,
+		input.FinishedAt,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to advance execution after result: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return nil, ErrExecutionStateConflict
+	}
+
+	tag, err = tx.Exec(ctx, `
+INSERT INTO execution_events (
+	execution_id,
+	attempt_id,
+	entity_type,
+	event_type,
+	from_status,
+	to_status,
+	actor_type,
+	actor_id,
+	message
+) VALUES
+(
+	$1,
+	NULL,
+	'execution',
+	$3,
+	$4,
+	$5,
+	'worker',
+	NULLIF($6, ''),
+	$7
+),
+(
+	$1,
+	$2,
+	'attempt',
+	'attempt_finished',
+	$8,
+	$9,
+	'worker',
+	NULLIF($6, ''),
+	'worker reported a terminal attempt result'
+)
+	`,
+		input.ExecutionID,
+		input.AttemptID,
+		executionEventType,
+		executionFrom,
+		string(executionTo),
+		input.WorkerID,
+		executionEventMessage,
+		attemptFrom,
+		string(attemptTo),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to insert completion events: %w", err)
+	}
+	if tag.RowsAffected() != 2 {
+		return nil, fmt.Errorf(
+			"unexpected completion event count: got %d, want 2",
+			tag.RowsAffected(),
+		)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("failed to commit completion transaction: %w", err)
+	}
+
+	return &FinalizeExecutionAttemptResult{
+		ExecutionID:     input.ExecutionID,
+		AttemptID:       input.AttemptID,
+		AttemptNo:       attemptNo,
+		AttemptStatus:   attemptTo,
+		ExecutionStatus: executionTo,
+		WillRetry:       willRetry,
+		NextDispatchAt:  nextDispatchAt,
+	}, nil
+}
+
+func (r *TaskRepository) RecoverExpiredAttempt(
+	ctx context.Context,
+	input RecoverExpiredAttemptInput,
+) (*RecoveryResult, error) {
+	if input.Now.IsZero() {
+		return nil, ErrInvalidTransitionInput
+	}
+
+	result := &RecoveryResult{}
+
+	var executionFrom string
+	var executionTo string
+	var attemptFrom string
+	var attemptTo string
+	var eventCount int
+
+	err := r.pool.QueryRow(ctx, `
+WITH candidate AS (
+	SELECT
+		a.id AS attempt_id,
+		a.execution_id,
+		a.attempt_no,
+		COALESCE(a.worker_id, '') AS worker_id,
+		a.status AS attempt_from_status,
+		e.status AS execution_from_status,
+		e.max_attempts,
+		e.retry_backoff_seconds
+	FROM execution_attempts AS a
+	JOIN executions AS e
+		ON e.id = a.execution_id
+	WHERE (
+		(a.status = 'scheduled' AND a.ack_deadline_at <= $1)
+		OR
+		(a.status = 'running' AND a.deadline_at <= $1)
+	)
+		AND e.status = a.status
+	ORDER BY
+		CASE
+			WHEN a.status = 'scheduled' THEN a.ack_deadline_at
+			ELSE a.deadline_at
+		END,
+		a.id
+	FOR UPDATE OF a, e SKIP LOCKED
+	LIMIT 1
+),
+decision AS (
+	SELECT
+		c.*,
+
+		CASE
+			WHEN c.attempt_from_status = 'scheduled' THEN 'rejected'
+			ELSE 'timeout'
+		END AS attempt_to_status,
+
+		c.attempt_no < c.max_attempts AS will_retry,
+
+		CASE
+			WHEN c.attempt_no < c.max_attempts THEN 'pending'
+			WHEN c.attempt_from_status = 'scheduled' THEN 'failed'
+			ELSE 'timeout'
+		END AS execution_to_status,
+
+		CASE
+			WHEN c.attempt_no < c.max_attempts
+			THEN $1 + c.retry_backoff_seconds * interval '1 second'
+			ELSE NULL
+		END AS next_dispatch_at,
+
+		CASE
+			WHEN c.attempt_from_status = 'scheduled'
+			THEN 'assignment acknowledgement deadline exceeded'
+			ELSE 'execution deadline exceeded'
+		END AS error_message
+	FROM candidate AS c
+),
+updated_attempt AS (
+	UPDATE execution_attempts AS a
+	SET
+		status = d.attempt_to_status,
+		error_message = d.error_message,
+		finished_at = $1,
+		updated_at = $1
+	FROM decision AS d
+	WHERE a.id = d.attempt_id
+	RETURNING a.id
+),
+updated_execution AS (
+	UPDATE executions AS e
+	SET
+		status = d.execution_to_status,
+		next_dispatch_at = COALESCE(
+			d.next_dispatch_at,
+			e.next_dispatch_at
+		),
+		finished_at = CASE
+			WHEN d.will_retry THEN NULL
+			ELSE $1
+		END,
+		updated_at = $1
+	FROM decision AS d
+	WHERE e.id = d.execution_id
+	RETURNING e.id
+),
+inserted_events AS (
+	INSERT INTO execution_events (
+		execution_id,
+		attempt_id,
+		entity_type,
+		event_type,
+		from_status,
+		to_status,
+		actor_type,
+		actor_id,
+		message
+	)
+	SELECT
+		d.execution_id,
+		event.attempt_id,
+		event.entity_type,
+		event.event_type,
+		event.from_status,
+		event.to_status,
+		'scheduler',
+		NULLIF($2, ''),
+		event.message
+	FROM decision AS d
+	CROSS JOIN LATERAL (
+		VALUES
+		(
+			NULL::uuid,
+			'execution'::text,
+			CASE
+				WHEN d.will_retry THEN 'execution_retry_scheduled'
+				ELSE 'execution_recovery_finished'
+			END,
+			d.execution_from_status,
+			d.execution_to_status,
+			CASE
+				WHEN d.will_retry
+				THEN 'expired attempt recovered; retry scheduled'
+				ELSE 'expired attempt recovered; retry budget exhausted'
+			END
+		),
+		(
+			d.attempt_id,
+			'attempt'::text,
+			CASE
+				WHEN d.attempt_from_status = 'scheduled'
+				THEN 'attempt_ack_timeout'
+				ELSE 'attempt_execution_timeout'
+			END,
+			d.attempt_from_status,
+			d.attempt_to_status,
+			d.error_message
+		)
+	) AS event(
+		attempt_id,
+		entity_type,
+		event_type,
+		from_status,
+		to_status,
+		message
+	)
+	RETURNING id
+)
+SELECT
+	d.execution_id,
+	d.attempt_id,
+	d.attempt_no,
+	d.worker_id,
+	d.execution_from_status,
+	d.execution_to_status,
+	d.attempt_from_status,
+	d.attempt_to_status,
+	d.next_dispatch_at,
+	(SELECT count(*)::int FROM inserted_events)
+FROM decision AS d
+JOIN updated_attempt AS ua
+  ON ua.id = d.attempt_id
+JOIN updated_execution AS ue
+  ON ue.id = d.execution_id
+	`, input.Now, input.ActorID).Scan(
+		&result.ExecutionID,
+		&result.AttemptID,
+		&result.AttemptNo,
+		&result.WorkerID,
+		&executionFrom,
+		&executionTo,
+		&attemptFrom,
+		&attemptTo,
+		&result.NextDispatchAt,
+		&eventCount,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNoRecoverableAttempt
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to recover expired attempt: %w", err)
+	}
+	if eventCount != 2 {
+		return nil, fmt.Errorf("unexpected recovery event count: got %d, want 2", eventCount)
+	}
+
+	result.PreviousExecutionStatus = Status(executionFrom)
+	result.PreviousAttemptStatus = AttemptStatus(attemptFrom)
+	result.ExecutionStatus = Status(executionTo)
+	result.AttemptStatus = AttemptStatus(attemptTo)
+
+	return result, nil
+}

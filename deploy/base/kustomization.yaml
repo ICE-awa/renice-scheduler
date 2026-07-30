@@ -7,3 +7,4 @@ resources:
   - etcd.yaml
   - scheduler.yaml
   - worker.yaml
+  - postgres.yaml

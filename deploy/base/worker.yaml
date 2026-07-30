@@ -15,7 +15,7 @@ spec:
     spec:
       containers:
         - name: worker
-          image: renice-scheduler-server:latest
+          image: renice-scheduler-server:dev-0.0.1
           command: ["./worker"]
           ports:
             - containerPort: 9000

@@ -1,0 +1,29 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: renice-scheduler-migrate
+  namespace: renice-scheduler
+spec:
+  backoffLimit: 5
+  activeDeadlineSeconds: 300
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app: renice-scheduler-migrate
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: migrate
+          image: renice-scheduler-server:dev-0.0.1
+          imagePullPolicy: IfNotPresent
+          command: ["./migrate"]
+          envFrom:
+            - configMapRef:
+                name: renice-scheduler-config
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  key: uri
+                  name: renice-scheduler-postgres-app

@@ -15,8 +15,14 @@ spec:
     spec:
       containers:
         - name: scheduler
-          image: renice-scheduler-server:latest
+          image: renice-scheduler-server:dev-0.0.1
           command: ["./scheduler"]
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: renice-scheduler-postgres-app
+                  key: uri
           envFrom:
             - configMapRef:
                 name: renice-scheduler-config

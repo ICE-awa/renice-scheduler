@@ -8,7 +8,7 @@ spec:
   source:
     repoURL: https://github.com/ICE-awa/renice-scheduler.git
     targetRevision: main
-    path: deploy/k8s/overlays/dev
+    path: deploy/overlays/dev
   destination:
     server: https://kubernetes.default.svc
     namespace: renice-scheduler

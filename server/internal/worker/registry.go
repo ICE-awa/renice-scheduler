@@ -3,8 +3,10 @@ package worker
 import (
 	"context"
 	"fmt"
-	clientv3 "go.etcd.io/etcd/client/v3"
 	"log/slog"
+	"time"
+
+	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
 type Registry struct {
@@ -21,21 +23,72 @@ func NewRegistry(endpoints []string) (*Registry, error) {
 	return &Registry{client}, nil
 }
 
+func waitContext(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (r *Registry) Run(
+	ctx context.Context,
+	id string,
+	addr string,
+) error {
+	for {
+		lost, err := r.Register(ctx, id, addr)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+
+			slog.Warn("failed to register worker",
+				slog.String("id", id),
+				slog.String("error", err.Error()),
+			)
+
+			if !waitContext(ctx, time.Second) {
+				return ctx.Err()
+			}
+			continue
+		}
+
+		slog.Info("worker registered",
+			slog.String("id", id),
+			slog.String("addr", addr),
+		)
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-lost:
+			slog.Warn("worker lease lost",
+				slog.String("id", id),
+			)
+		}
+	}
+}
+
 func (r *Registry) Register(ctx context.Context, id string, addr string) (chan struct{}, error) {
 	lease, err := r.client.Grant(ctx, 5)
 	if err != nil {
-		return nil, fmt.Errorf("failed to grant lease: %v", err)
+		return nil, fmt.Errorf("failed to grant lease: %w", err)
 	}
 
 	key := "/workers/" + id
 	_, err = r.client.Put(ctx, key, addr, clientv3.WithLease(lease.ID))
 	if err != nil {
-		return nil, fmt.Errorf("failed to register worker: %v", err)
+		return nil, fmt.Errorf("failed to register worker: %w", err)
 	}
 
 	keepAliveCh, err := r.client.KeepAlive(ctx, lease.ID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to register keep alive: %v", err)
+		return nil, fmt.Errorf("failed to register keep alive: %w", err)
 	}
 
 	lost := make(chan struct{})
