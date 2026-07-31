@@ -127,6 +127,17 @@ Worker Pod，并验证 deadline recovery、重试 attempt、fencing token 递增
 实验前置条件、命令、断言和证据文件说明见
 [`docs/worker-failure-recovery.md`](docs/worker-failure-recovery.md)。
 
+## Scheduler Leader 故障切换实验
+
+Scheduler 使用 Kubernetes Pod 名作为 etcd election value 和数据库 execution event 的
+`actor_id`。仓库提供了 Leader failover 脚本：它会定位并强制删除当前 Leader Pod，
+等待另一个 Scheduler 接任，然后验证新 Leader 完成 attempt recovery、重新派发、
+fencing token 递增和幂等重放。
+
+该脚本具有破坏性，只能在开发或专用实验集群运行。前置条件、命令、安全检查、证据
+文件、实测记录与实验边界见
+[`docs/scheduler-leader-failover.md`](docs/scheduler-leader-failover.md)。
+
 如需使用 Argo CD 部署，则需要先创建 namespace 并下载 ArgoCD
 ```bash
 kubectl create namespace argocd --dry-run=client -o yaml | kubectl apply -f -

@@ -48,6 +48,7 @@ const (
 )
 
 var (
+	ErrSchedulerIDRequired       = errors.New("scheduler id is required")
 	ErrLeaderSessionLost         = errors.New("leader session lost")
 	ErrAssignmentRejected        = errors.New("assignment rejected")
 	ErrAssignmentAckTimeout      = errors.New("assignment ack timeout")
@@ -69,6 +70,7 @@ type assignmentAckDelivery struct {
 }
 
 type Scheduler struct {
+	id                   string
 	client               *clientv3.Client
 	workers              map[string]*workerConn
 	mu                   sync.Mutex
@@ -78,7 +80,16 @@ type Scheduler struct {
 	scheduleInterval     time.Duration
 }
 
-func NewScheduler(endpoints []string, taskRepo task.ExecutionRepository) (*Scheduler, error) {
+func NewScheduler(
+	id string,
+	endpoints []string,
+	taskRepo task.ExecutionRepository,
+) (*Scheduler, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, ErrSchedulerIDRequired
+	}
+
 	client, err := clientv3.New(clientv3.Config{
 		Endpoints: endpoints,
 	})
@@ -87,6 +98,7 @@ func NewScheduler(endpoints []string, taskRepo task.ExecutionRepository) (*Sched
 	}
 
 	return &Scheduler{
+		id:                   id,
 		client:               client,
 		workers:              make(map[string]*workerConn),
 		taskRepo:             taskRepo,
@@ -131,8 +143,10 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			"/election/scheduler",
 		)
 
-		slog.Info("waiting as follower")
-		if err := election.Campaign(ctx, "scheduler"); err != nil {
+		slog.Info("waiting as follower",
+			slog.String("scheduler_id", s.id),
+		)
+		if err := election.Campaign(ctx, s.id); err != nil {
 			session.Close()
 
 			if ctx.Err() != nil {
@@ -140,13 +154,17 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			}
 
 			if errors.Is(err, concurrency.ErrSessionExpired) {
-				slog.Warn("session expired, retrying")
+				slog.Warn("session expired, retrying",
+					slog.String("scheduler_id", s.id),
+				)
 				continue
 			}
 
 			return err
 		}
-		slog.Info("elected as leader")
+		slog.Info("elected as leader",
+			slog.String("scheduler_id", s.id),
+		)
 
 		err = s.runLeader(ctx, session)
 		session.Close()
@@ -156,7 +174,9 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		}
 
 		if errors.Is(err, ErrLeaderSessionLost) {
-			slog.Warn("leader session lost, campaigning again")
+			slog.Warn("leader session lost, campaigning again",
+				slog.String("scheduler_id", s.id),
+			)
 			continue
 		}
 
@@ -261,7 +281,7 @@ func (s *Scheduler) materializeDueSchedules(ctx context.Context) error {
 			queryCtx,
 			task.MaterializeNextDueScheduleInput{
 				Now:     time.Now().UTC(),
-				ActorID: "scheduler",
+				ActorID: s.id,
 			},
 		)
 		cancel()
@@ -333,7 +353,7 @@ func (s *Scheduler) recoverExpiredAttempts(ctx context.Context) error {
 			queryCtx,
 			task.RecoverExpiredAttemptInput{
 				Now:     time.Now().UTC(),
-				ActorID: "scheduler",
+				ActorID: s.id,
 			},
 		)
 		cancel()
@@ -434,7 +454,7 @@ func (s *Scheduler) DispatchNextExecution(ctx context.Context) error {
 		task.ScheduleNextExecutionInput{
 			Now:           now,
 			AckDeadlineAt: ackDeadlineAt,
-			ActorID:       "scheduler",
+			ActorID:       s.id,
 		},
 	)
 	if err != nil {
@@ -473,7 +493,7 @@ func (s *Scheduler) DispatchNextExecution(ctx context.Context) error {
 					WorkerID:     worker.id,
 					StartedAt:    startedAt,
 					DeadlineAt:   deadlineAt,
-					ActorID:      "scheduler",
+					ActorID:      s.id,
 				},
 			)
 		},

@@ -25,7 +25,7 @@ func TestMaterializeDueSchedulesDrainsRepository(t *testing.T) {
 			},
 		},
 	}
-	s := &Scheduler{taskRepo: repo}
+	s := &Scheduler{id: testSchedulerID, taskRepo: repo}
 
 	if err := s.materializeDueSchedules(context.Background()); err != nil {
 		t.Fatalf("materializeDueSchedules() error = %v", err)
@@ -40,8 +40,8 @@ func TestMaterializeDueSchedulesDrainsRepository(t *testing.T) {
 		if input.Now.IsZero() {
 			t.Fatalf("materialize input %d has zero Now", i)
 		}
-		if input.ActorID != "scheduler" {
-			t.Fatalf("materialize input %d ActorID = %q, want scheduler", i, input.ActorID)
+		if input.ActorID != testSchedulerID {
+			t.Fatalf("materialize input %d ActorID = %q, want %q", i, input.ActorID, testSchedulerID)
 		}
 	}
 }
@@ -51,7 +51,7 @@ func TestMaterializeDueSchedulesReturnsRepositoryError(t *testing.T) {
 
 	repositoryErr := errors.New("database unavailable")
 	repo := &fakeExecutionRepository{materializeErr: repositoryErr}
-	s := &Scheduler{taskRepo: repo}
+	s := &Scheduler{id: testSchedulerID, taskRepo: repo}
 
 	err := s.materializeDueSchedules(context.Background())
 	if !errors.Is(err, repositoryErr) {
@@ -74,7 +74,7 @@ func TestMaterializeDueSchedulesSkipsClosedInvalidSchedule(t *testing.T) {
 			},
 		},
 	}
-	s := &Scheduler{taskRepo: repo}
+	s := &Scheduler{id: testSchedulerID, taskRepo: repo}
 
 	if err := s.materializeDueSchedules(context.Background()); err != nil {
 		t.Fatalf("materializeDueSchedules() error = %v", err)
@@ -91,6 +91,7 @@ func TestRunScheduleLoopStopsWhenLeaderContextIsCancelled(t *testing.T) {
 		materializeStarted: make(chan struct{}, 1),
 	}
 	s := &Scheduler{
+		id:               testSchedulerID,
 		taskRepo:         repo,
 		scheduleInterval: time.Hour,
 	}

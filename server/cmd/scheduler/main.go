@@ -46,7 +46,11 @@ func run() error {
 
 	taskRepo := task.NewTaskRepository(db)
 
-	s, err := scheduler.NewScheduler([]string{cfg.Etcd.Endpoint}, taskRepo)
+	s, err := scheduler.NewScheduler(
+		cfg.Pod.Name,
+		[]string{cfg.Etcd.Endpoint},
+		taskRepo,
+	)
 	if err != nil {
 		return err
 	}

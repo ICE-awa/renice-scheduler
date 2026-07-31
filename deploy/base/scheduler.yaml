@@ -15,12 +15,16 @@ spec:
     spec:
       containers:
         - name: scheduler
-          image: renice-scheduler-server:dev-0.0.2
+          image: renice-scheduler-server:dev-0.0.3
           command: ["./scheduler"]
           ports:
             - name: http
               containerPort: 8080
           env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:

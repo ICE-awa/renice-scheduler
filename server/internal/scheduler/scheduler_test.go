@@ -13,6 +13,37 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+const testSchedulerID = "scheduler-test"
+
+func TestNewSchedulerRequiresID(t *testing.T) {
+	t.Parallel()
+
+	for _, id := range []string{"", " \t\n "} {
+		_, err := NewScheduler(id, []string{"http://127.0.0.1:2379"}, nil)
+		if !errors.Is(err, ErrSchedulerIDRequired) {
+			t.Fatalf("NewScheduler(%q) error = %v, want ErrSchedulerIDRequired", id, err)
+		}
+	}
+}
+
+func TestNewSchedulerTrimsID(t *testing.T) {
+	t.Parallel()
+
+	s, err := NewScheduler(
+		"  "+testSchedulerID+"  ",
+		[]string{"http://127.0.0.1:2379"},
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("NewScheduler() error = %v", err)
+	}
+	t.Cleanup(s.Close)
+
+	if s.id != testSchedulerID {
+		t.Fatalf("Scheduler id = %q, want %q", s.id, testSchedulerID)
+	}
+}
+
 // fakeWorkerStream 只实现 Scheduler 实际使用的 Send 和 Recv。
 // 不需要启动真实 gRPC Server，就可以测试 Dispatch 和 ACK 协作。
 type fakeWorkerStream struct {
@@ -338,6 +369,7 @@ func newSchedulerTestHarnessWithRepository(
 	const workerKey = "/workers/worker-test"
 
 	s := &Scheduler{
+		id: testSchedulerID,
 		workers: map[string]*workerConn{
 			workerKey: worker,
 		},
@@ -1053,10 +1085,11 @@ func TestDispatchNextExecutionAcceptedAckMarksRunning(t *testing.T) {
 	if len(gotRepo.scheduleInputs) != 1 {
 		t.Fatalf("ScheduleNextExecution() calls = %d, want 1", len(gotRepo.scheduleInputs))
 	}
-	if gotRepo.scheduleInputs[0].ActorID != "scheduler" {
+	if gotRepo.scheduleInputs[0].ActorID != testSchedulerID {
 		t.Fatalf(
-			"schedule ActorID = %q, want scheduler",
+			"schedule ActorID = %q, want %q",
 			gotRepo.scheduleInputs[0].ActorID,
+			testSchedulerID,
 		)
 	}
 	if len(gotRepo.markInputs) != 1 {
@@ -1072,8 +1105,8 @@ func TestDispatchNextExecutionAcceptedAckMarksRunning(t *testing.T) {
 	if markInput.WorkerID != "worker-test" {
 		t.Fatalf("MarkExecutionRunning WorkerID = %q, want worker-test", markInput.WorkerID)
 	}
-	if markInput.ActorID != "scheduler" {
-		t.Fatalf("MarkExecutionRunning ActorID = %q, want scheduler", markInput.ActorID)
+	if markInput.ActorID != testSchedulerID {
+		t.Fatalf("MarkExecutionRunning ActorID = %q, want %q", markInput.ActorID, testSchedulerID)
 	}
 	if markInput.StartedAt.IsZero() {
 		t.Fatal("MarkExecutionRunning StartedAt is zero")

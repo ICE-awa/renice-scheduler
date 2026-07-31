@@ -33,7 +33,7 @@ func TestRecoverExpiredAttemptsDrainsRepository(t *testing.T) {
 		},
 	}
 
-	s := &Scheduler{taskRepo: repo}
+	s := &Scheduler{id: testSchedulerID, taskRepo: repo}
 	if err := s.recoverExpiredAttempts(context.Background()); err != nil {
 		t.Fatalf("recoverExpiredAttempts() error = %v", err)
 	}
@@ -48,8 +48,8 @@ func TestRecoverExpiredAttemptsDrainsRepository(t *testing.T) {
 		if input.Now.IsZero() {
 			t.Fatalf("recover input %d has zero Now", i)
 		}
-		if input.ActorID != "scheduler" {
-			t.Fatalf("recover input %d ActorID = %q, want scheduler", i, input.ActorID)
+		if input.ActorID != testSchedulerID {
+			t.Fatalf("recover input %d ActorID = %q, want %q", i, input.ActorID, testSchedulerID)
 		}
 	}
 }
@@ -61,6 +61,7 @@ func TestRunRecoveryLoopStopsWhenLeaderContextIsCancelled(t *testing.T) {
 		recoverStarted: make(chan struct{}, 1),
 	}
 	s := &Scheduler{
+		id:               testSchedulerID,
 		taskRepo:         repo,
 		recoveryInterval: time.Hour,
 	}
