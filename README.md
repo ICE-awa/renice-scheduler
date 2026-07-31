@@ -82,6 +82,25 @@ curl -X POST http://127.0.0.1:8080/api/v1/tasks/<task_id>/schedules \
 `pending` execution。一次性计划随后被关闭；Scheduler 重启或并发扫描不会为
 同一个 `schedule_id + scheduled_at` 重复生成 execution。
 
+为任务创建周期计划。当前只接受标准五字段 Cron，`timezone` 使用 IANA 时区名；
+省略时默认为 `Asia/Shanghai`：
+
+```bash
+curl -X POST http://127.0.0.1:8080/api/v1/tasks/<task_id>/schedules \
+  -H "Authorization: Bearer ${ADMIN_API_KEY}" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "schedule_type": "cron",
+    "cron_expression": "*/5 * * * *",
+    "timezone": "Asia/Shanghai"
+  }'
+```
+
+每次触发后，Leader 会在创建 `pending` execution 的同一事务中推进
+`next_run_at`。当前停机补偿采用 coalesce 策略：如果 Scheduler 停机期间错过多次
+触发，恢复后只为最早的未处理 fire 创建一条 execution，再从恢复时刻计算下一次
+未来触发，避免瞬间灌入大量补偿任务。
+
 使用响应中的 `id`（即 `task_id`）手动触发一次执行。相同的
 `Idempotency-Key` 重复请求
 会返回同一条 execution，而不会重复创建：

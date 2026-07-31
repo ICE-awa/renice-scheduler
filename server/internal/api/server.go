@@ -230,8 +230,10 @@ func (s *Server) handleCreateTask(response http.ResponseWriter, request *http.Re
 }
 
 type createScheduleRequest struct {
-	ScheduleType string    `json:"schedule_type"`
-	RunAt        time.Time `json:"run_at"`
+	ScheduleType   string     `json:"schedule_type"`
+	CronExpression string     `json:"cron_expression,omitempty"`
+	RunAt          *time.Time `json:"run_at,omitempty"`
+	Timezone       string     `json:"timezone,omitempty"`
 }
 
 type scheduleResponse struct {
@@ -256,9 +258,11 @@ func (s *Server) handleCreateSchedule(response http.ResponseWriter, request *htt
 	}
 
 	record, err := s.service.CreateSchedule(request.Context(), task.CreateScheduleCommand{
-		TaskID:       request.PathValue("task_id"),
-		ScheduleType: body.ScheduleType,
-		RunAt:        body.RunAt,
+		TaskID:         request.PathValue("task_id"),
+		ScheduleType:   body.ScheduleType,
+		CronExpression: body.CronExpression,
+		RunAt:          body.RunAt,
+		Timezone:       body.Timezone,
 	})
 	if err != nil {
 		s.handleServiceError(response, request, err)

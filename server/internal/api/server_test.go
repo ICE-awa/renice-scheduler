@@ -247,6 +247,7 @@ func TestServerCreatesOnceSchedule(t *testing.T) {
 	}
 	if service.createScheduleCommand.TaskID != taskID ||
 		service.createScheduleCommand.ScheduleType != task.ScheduleTypeOnce ||
+		service.createScheduleCommand.RunAt == nil ||
 		!service.createScheduleCommand.RunAt.Equal(runAt) {
 		t.Fatalf("CreateSchedule command = %#v", service.createScheduleCommand)
 	}
@@ -256,6 +257,57 @@ func TestServerCreatesOnceSchedule(t *testing.T) {
 		t.Fatalf("json.Unmarshal(response) error = %v", err)
 	}
 	if body.ID != scheduleID || body.NextRunAt == nil || !body.NextRunAt.Equal(runAt) {
+		t.Fatalf("schedule response = %#v", body)
+	}
+}
+
+func TestServerCreatesCronSchedule(t *testing.T) {
+	now := time.Date(2026, time.July, 30, 2, 0, 0, 0, time.UTC)
+	nextRunAt := now.Add(time.Hour)
+	taskID := uuid.NewString()
+	scheduleID := uuid.NewString()
+	expression := "0 9 * * *"
+	service := &fakeControlService{
+		createScheduleResult: &task.ScheduleRecord{
+			ID: scheduleID, TaskID: taskID, ScheduleType: task.ScheduleTypeCron,
+			CronExpression: &expression, Timezone: "Asia/Shanghai",
+			NextRunAt: &nextRunAt, Enabled: true, CreatedAt: now, UpdatedAt: now,
+		},
+	}
+	server := newTestServer(t, service)
+	response := httptest.NewRecorder()
+	request := authorizedRequest(
+		http.MethodPost,
+		"/api/v1/tasks/"+taskID+"/schedules",
+		[]byte(`{
+			"schedule_type":"cron",
+			"cron_expression":"0 9 * * *",
+			"timezone":"Asia/Shanghai"
+		}`),
+	)
+
+	server.Handler().ServeHTTP(response, request)
+
+	if response.Code != http.StatusCreated {
+		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
+	}
+	command := service.createScheduleCommand
+	if command.TaskID != taskID ||
+		command.ScheduleType != task.ScheduleTypeCron ||
+		command.CronExpression != expression ||
+		command.Timezone != "Asia/Shanghai" ||
+		command.RunAt != nil {
+		t.Fatalf("CreateSchedule command = %#v", command)
+	}
+
+	var body scheduleResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatalf("json.Unmarshal(response) error = %v", err)
+	}
+	if body.ID != scheduleID ||
+		body.CronExpression == nil || *body.CronExpression != expression ||
+		body.RunAt != nil ||
+		body.NextRunAt == nil || !body.NextRunAt.Equal(nextRunAt) {
 		t.Fatalf("schedule response = %#v", body)
 	}
 }

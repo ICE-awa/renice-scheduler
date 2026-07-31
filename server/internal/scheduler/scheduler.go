@@ -270,7 +270,8 @@ func (s *Scheduler) materializeDueSchedules(ctx context.Context) error {
 			return nil
 		}
 		if errors.Is(err, task.ErrTaskNotFound) ||
-			errors.Is(err, task.ErrTaskUnavailable) {
+			errors.Is(err, task.ErrTaskUnavailable) ||
+			errors.Is(err, task.ErrInvalidScheduleConfiguration) {
 			slog.Warn("due schedule closed without execution",
 				slog.String("error", err.Error()),
 			)
@@ -285,9 +286,11 @@ func (s *Scheduler) materializeDueSchedules(ctx context.Context) error {
 
 		slog.Info("scheduled execution materialized",
 			slog.String("schedule_id", result.ScheduleID),
+			slog.String("schedule_type", result.ScheduleType),
 			slog.String("execution_id", result.ExecutionID),
 			slog.String("task_id", result.TaskID),
 			slog.Time("scheduled_at", result.ScheduledAt),
+			slog.Any("next_run_at", result.NextRunAt),
 			slog.Bool("created", result.Created),
 		)
 	}

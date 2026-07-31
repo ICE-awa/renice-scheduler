@@ -130,6 +130,76 @@ RETURNING
 	return record, nil
 }
 
+func (r *TaskRepository) CreateCronSchedule(
+	ctx context.Context,
+	input CreateCronScheduleInput,
+) (*ScheduleRecord, error) {
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("failed to begin create cron schedule transaction: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	var enabled bool
+	var archivedAt *time.Time
+	err = tx.QueryRow(ctx, `
+SELECT enabled, archived_at
+FROM tasks
+WHERE id = $1
+FOR SHARE
+	`, input.TaskID).Scan(&enabled, &archivedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrTaskNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to query task for cron schedule: %w", err)
+	}
+	if !enabled || archivedAt != nil {
+		return nil, ErrTaskUnavailable
+	}
+
+	record := &ScheduleRecord{}
+	err = tx.QueryRow(ctx, `
+INSERT INTO task_schedules (
+	id, task_id, schedule_type, cron_expression,
+	timezone, next_run_at
+) VALUES (
+	$1, $2, 'cron', $3,
+	$4, $5
+)
+RETURNING
+	id, task_id, schedule_type, cron_expression, run_at,
+	timezone, next_run_at, last_triggered_at, enabled,
+	created_at, updated_at
+	`,
+		uuid.NewString(),
+		input.TaskID,
+		input.CronExpression,
+		input.Timezone,
+		input.NextRunAt,
+	).Scan(
+		&record.ID,
+		&record.TaskID,
+		&record.ScheduleType,
+		&record.CronExpression,
+		&record.RunAt,
+		&record.Timezone,
+		&record.NextRunAt,
+		&record.LastTriggeredAt,
+		&record.Enabled,
+		&record.CreatedAt,
+		&record.UpdatedAt,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create cron schedule: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("failed to commit create cron schedule transaction: %w", err)
+	}
+	return record, nil
+}
+
 func (r *TaskRepository) CreateManualExecution(
 	ctx context.Context,
 	input CreateManualExecutionInput,
@@ -446,22 +516,72 @@ func (r *TaskRepository) MaterializeNextDueSchedule(
 
 	var scheduleID string
 	var taskID string
+	var scheduleType string
+	var cronExpression *string
+	var timezone string
 	var scheduledAt time.Time
 	err = tx.QueryRow(ctx, `
-SELECT id, task_id, next_run_at
+SELECT
+	id, task_id, schedule_type, cron_expression,
+	timezone, next_run_at
 FROM task_schedules
-WHERE schedule_type = 'once'
-	AND enabled = TRUE
+WHERE enabled = TRUE
 	AND next_run_at <= $1
 ORDER BY next_run_at, id
 FOR UPDATE SKIP LOCKED
 LIMIT 1
-	`, input.Now).Scan(&scheduleID, &taskID, &scheduledAt)
+	`, input.Now).Scan(
+		&scheduleID,
+		&taskID,
+		&scheduleType,
+		&cronExpression,
+		&timezone,
+		&scheduledAt,
+	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNoDueSchedule
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to claim due schedule: %w", err)
+	}
+
+	var nextRunAt *time.Time
+	switch scheduleType {
+	case ScheduleTypeOnce:
+		// Once 没有下一次触发时间，物化成功后会被关闭。
+	case ScheduleTypeCron:
+		if cronExpression == nil {
+			return nil, commitInvalidScheduleClosure(
+				ctx,
+				tx,
+				scheduleID,
+				input.Now,
+				invalidScheduleConfiguration("cron schedule has NULL cron_expression"),
+			)
+		}
+
+		next, scheduleErr := nextCronRun(*cronExpression, timezone, input.Now)
+		if scheduleErr != nil {
+			return nil, commitInvalidScheduleClosure(
+				ctx,
+				tx,
+				scheduleID,
+				input.Now,
+				scheduleErr,
+			)
+		}
+		nextRunAt = &next
+
+	default:
+		return nil, commitInvalidScheduleClosure(
+			ctx,
+			tx,
+			scheduleID,
+			input.Now,
+			invalidScheduleConfiguration(
+				fmt.Sprintf("unsupported schedule_type %q", scheduleType),
+			),
+		)
 	}
 
 	var taskType string
@@ -488,7 +608,7 @@ FOR SHARE
 		&archivedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
-		if disableErr := closeClaimedOnceSchedule(ctx, tx, scheduleID, input.Now, false); disableErr != nil {
+		if disableErr := closeClaimedSchedule(ctx, tx, scheduleID, input.Now); disableErr != nil {
 			return nil, disableErr
 		}
 		if commitErr := tx.Commit(ctx); commitErr != nil {
@@ -500,7 +620,7 @@ FOR SHARE
 		return nil, fmt.Errorf("failed to query scheduled task: %w", err)
 	}
 	if !taskEnabled || archivedAt != nil {
-		if err := closeClaimedOnceSchedule(ctx, tx, scheduleID, input.Now, false); err != nil {
+		if err := closeClaimedSchedule(ctx, tx, scheduleID, input.Now); err != nil {
 			return nil, err
 		}
 		if err := tx.Commit(ctx); err != nil {
@@ -510,10 +630,11 @@ FOR SHARE
 	}
 
 	result := &MaterializedExecution{
-		ScheduleID:  scheduleID,
-		TaskID:      taskID,
-		ScheduledAt: scheduledAt,
-		Created:     true,
+		ScheduleID:   scheduleID,
+		ScheduleType: scheduleType,
+		TaskID:       taskID,
+		ScheduledAt:  scheduledAt,
+		Created:      true,
 	}
 	idempotencyKey := fmt.Sprintf(
 		"schedule:%s:%s",
@@ -580,8 +701,32 @@ INSERT INTO execution_events (
 		}
 	}
 
-	if err := closeClaimedOnceSchedule(ctx, tx, scheduleID, input.Now, true); err != nil {
-		return nil, err
+	switch scheduleType {
+	case ScheduleTypeOnce:
+		if err := closeTriggeredOnceSchedule(ctx, tx, scheduleID, input.Now); err != nil {
+			return nil, err
+		}
+
+	case ScheduleTypeCron:
+		if nextRunAt == nil {
+			return nil, ErrExecutionStateConflict
+		}
+		if err := advanceClaimedCronSchedule(
+			ctx,
+			tx,
+			scheduleID,
+			input.Now,
+			scheduledAt,
+			*nextRunAt,
+		); err != nil {
+			return nil, err
+		}
+		result.NextRunAt = nextRunAt
+
+	default:
+		return nil, invalidScheduleConfiguration(
+			fmt.Sprintf("unsupported schedule_type %q", scheduleType),
+		)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("failed to commit schedule materialization: %w", err)
@@ -590,26 +735,93 @@ INSERT INTO execution_events (
 	return result, nil
 }
 
-func closeClaimedOnceSchedule(
+func commitInvalidScheduleClosure(
 	ctx context.Context,
 	tx pgx.Tx,
 	scheduleID string,
 	closedAt time.Time,
-	triggered bool,
+	cause error,
+) error {
+	if err := closeClaimedSchedule(ctx, tx, scheduleID, closedAt); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("failed to commit invalid schedule closure: %w", err)
+	}
+	return fmt.Errorf("schedule %s: %w", scheduleID, cause)
+}
+
+func closeClaimedSchedule(
+	ctx context.Context,
+	tx pgx.Tx,
+	scheduleID string,
+	closedAt time.Time,
 ) error {
 	tag, err := tx.Exec(ctx, `
 UPDATE task_schedules
 SET
 	enabled = FALSE,
 	next_run_at = NULL,
-	last_triggered_at = CASE WHEN $3 THEN $2 ELSE last_triggered_at END,
+	updated_at = $2
+WHERE id = $1
+	AND enabled = TRUE
+	`, scheduleID, closedAt)
+	if err != nil {
+		return fmt.Errorf("failed to close schedule: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrExecutionStateConflict
+	}
+	return nil
+}
+
+func closeTriggeredOnceSchedule(
+	ctx context.Context,
+	tx pgx.Tx,
+	scheduleID string,
+	triggeredAt time.Time,
+) error {
+	tag, err := tx.Exec(ctx, `
+UPDATE task_schedules
+SET
+	enabled = FALSE,
+	next_run_at = NULL,
+	last_triggered_at = $2,
 	updated_at = $2
 WHERE id = $1
 	AND schedule_type = 'once'
 	AND enabled = TRUE
-	`, scheduleID, closedAt, triggered)
+	`, scheduleID, triggeredAt)
 	if err != nil {
-		return fmt.Errorf("failed to close once schedule: %w", err)
+		return fmt.Errorf("failed to close triggered once schedule: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrExecutionStateConflict
+	}
+	return nil
+}
+
+func advanceClaimedCronSchedule(
+	ctx context.Context,
+	tx pgx.Tx,
+	scheduleID string,
+	triggeredAt time.Time,
+	claimedRunAt time.Time,
+	nextRunAt time.Time,
+) error {
+	tag, err := tx.Exec(ctx, `
+UPDATE task_schedules
+SET
+	next_run_at = $3,
+	last_triggered_at = $2,
+	updated_at = $2
+WHERE id = $1
+	AND schedule_type = 'cron'
+	AND enabled = TRUE
+	AND next_run_at = $4
+	`, scheduleID, triggeredAt, nextRunAt, claimedRunAt)
+	if err != nil {
+		return fmt.Errorf("failed to advance cron schedule: %w", err)
 	}
 	if tag.RowsAffected() != 1 {
 		return ErrExecutionStateConflict

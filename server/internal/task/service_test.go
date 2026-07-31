@@ -11,18 +11,19 @@ import (
 )
 
 type fakeControlRepository struct {
-	createTaskInput       CreateTaskInput
-	createTaskResult      *TaskRecord
-	createTaskErr         error
-	createScheduleInput   CreateOnceScheduleInput
-	createScheduleResult  *ScheduleRecord
-	createScheduleErr     error
-	createExecutionInput  CreateManualExecutionInput
-	createExecutionResult *ExecutionRecord
-	createExecutionErr    error
-	executionID           string
-	executionDetail       *ExecutionDetail
-	executionDetailErr    error
+	createTaskInput         CreateTaskInput
+	createTaskResult        *TaskRecord
+	createTaskErr           error
+	createOnceScheduleInput CreateOnceScheduleInput
+	createCronScheduleInput CreateCronScheduleInput
+	createScheduleResult    *ScheduleRecord
+	createScheduleErr       error
+	createExecutionInput    CreateManualExecutionInput
+	createExecutionResult   *ExecutionRecord
+	createExecutionErr      error
+	executionID             string
+	executionDetail         *ExecutionDetail
+	executionDetailErr      error
 }
 
 func (r *fakeControlRepository) CreateTask(
@@ -45,7 +46,15 @@ func (r *fakeControlRepository) CreateOnceSchedule(
 	_ context.Context,
 	input CreateOnceScheduleInput,
 ) (*ScheduleRecord, error) {
-	r.createScheduleInput = input
+	r.createOnceScheduleInput = input
+	return r.createScheduleResult, r.createScheduleErr
+}
+
+func (r *fakeControlRepository) CreateCronSchedule(
+	_ context.Context,
+	input CreateCronScheduleInput,
+) (*ScheduleRecord, error) {
+	r.createCronScheduleInput = input
 	return r.createScheduleResult, r.createScheduleErr
 }
 
@@ -151,7 +160,7 @@ func TestServiceCreateScheduleNormalizesOnceSchedule(t *testing.T) {
 	record, err := service.CreateSchedule(context.Background(), CreateScheduleCommand{
 		TaskID:       taskID,
 		ScheduleType: " ONCE ",
-		RunAt:        runAt,
+		RunAt:        &runAt,
 	})
 	if err != nil {
 		t.Fatalf("CreateSchedule() error = %v", err)
@@ -159,12 +168,65 @@ func TestServiceCreateScheduleNormalizesOnceSchedule(t *testing.T) {
 	if record != repo.createScheduleResult {
 		t.Fatal("CreateSchedule() did not return repository result")
 	}
-	if repo.createScheduleInput.TaskID != taskID {
-		t.Fatalf("TaskID = %q, want %q", repo.createScheduleInput.TaskID, taskID)
+	if repo.createOnceScheduleInput.TaskID != taskID {
+		t.Fatalf("TaskID = %q, want %q", repo.createOnceScheduleInput.TaskID, taskID)
 	}
-	if !repo.createScheduleInput.RunAt.Equal(runAt.UTC()) ||
-		repo.createScheduleInput.RunAt.Location() != time.UTC {
-		t.Fatalf("RunAt = %v, want UTC %v", repo.createScheduleInput.RunAt, runAt.UTC())
+	if !repo.createOnceScheduleInput.RunAt.Equal(runAt.UTC()) ||
+		repo.createOnceScheduleInput.RunAt.Location() != time.UTC {
+		t.Fatalf("RunAt = %v, want UTC %v", repo.createOnceScheduleInput.RunAt, runAt.UTC())
+	}
+}
+
+func TestServiceCreateScheduleNormalizesCronSchedule(t *testing.T) {
+	now := time.Date(2026, time.July, 30, 8, 30, 0, 0, time.FixedZone("CST", 8*60*60))
+	taskID := uuid.NewString()
+	repo := &fakeControlRepository{
+		createScheduleResult: &ScheduleRecord{ID: uuid.NewString()},
+	}
+	service := NewService(repo)
+	service.now = func() time.Time { return now }
+
+	record, err := service.CreateSchedule(context.Background(), CreateScheduleCommand{
+		TaskID:         taskID,
+		ScheduleType:   " CRON ",
+		CronExpression: "  0   9  * * *  ",
+	})
+	if err != nil {
+		t.Fatalf("CreateSchedule() error = %v", err)
+	}
+	if record != repo.createScheduleResult {
+		t.Fatal("CreateSchedule() did not return repository result")
+	}
+
+	input := repo.createCronScheduleInput
+	if input.TaskID != taskID || input.CronExpression != "0 9 * * *" {
+		t.Fatalf("cron schedule input = %#v", input)
+	}
+	if input.Timezone != DefaultScheduleTimezone {
+		t.Fatalf("Timezone = %q, want %q", input.Timezone, DefaultScheduleTimezone)
+	}
+	wantNext := time.Date(2026, time.July, 30, 1, 0, 0, 0, time.UTC)
+	if !input.NextRunAt.Equal(wantNext) {
+		t.Fatalf("NextRunAt = %v, want %v", input.NextRunAt, wantNext)
+	}
+}
+
+func TestNextCronRunUsesConfiguredTimezone(t *testing.T) {
+	after := time.Date(2026, time.July, 30, 0, 30, 0, 0, time.UTC)
+
+	shanghai, err := nextCronRun("0 9 * * *", "Asia/Shanghai", after)
+	if err != nil {
+		t.Fatalf("nextCronRun(Asia/Shanghai) error = %v", err)
+	}
+	newYork, err := nextCronRun("0 9 * * *", "America/New_York", after)
+	if err != nil {
+		t.Fatalf("nextCronRun(America/New_York) error = %v", err)
+	}
+
+	wantShanghai := time.Date(2026, time.July, 30, 1, 0, 0, 0, time.UTC)
+	wantNewYork := time.Date(2026, time.July, 30, 13, 0, 0, 0, time.UTC)
+	if !shanghai.Equal(wantShanghai) || !newYork.Equal(wantNewYork) {
+		t.Fatalf("next runs = Shanghai %v, New York %v", shanghai, newYork)
 	}
 }
 
@@ -178,19 +240,33 @@ func TestServiceCreateScheduleRejectsInvalidInput(t *testing.T) {
 		{
 			name: "invalid task ID",
 			command: CreateScheduleCommand{
-				TaskID: "not-a-uuid", ScheduleType: ScheduleTypeOnce, RunAt: now.Add(time.Hour),
+				TaskID: "not-a-uuid", ScheduleType: ScheduleTypeOnce, RunAt: timePointer(now.Add(time.Hour)),
 			},
 		},
 		{
 			name: "unsupported schedule type",
 			command: CreateScheduleCommand{
-				TaskID: taskID, ScheduleType: "cron", RunAt: now.Add(time.Hour),
+				TaskID: taskID, ScheduleType: "interval", RunAt: timePointer(now.Add(time.Hour)),
 			},
 		},
 		{
 			name: "past run time",
 			command: CreateScheduleCommand{
-				TaskID: taskID, ScheduleType: ScheduleTypeOnce, RunAt: now,
+				TaskID: taskID, ScheduleType: ScheduleTypeOnce, RunAt: timePointer(now),
+			},
+		},
+		{
+			name: "cron expression is mutually exclusive",
+			command: CreateScheduleCommand{
+				TaskID: taskID, ScheduleType: ScheduleTypeOnce,
+				RunAt: timePointer(now.Add(time.Hour)), CronExpression: "0 9 * * *",
+			},
+		},
+		{
+			name: "timezone is not used by once schedule",
+			command: CreateScheduleCommand{
+				TaskID: taskID, ScheduleType: ScheduleTypeOnce,
+				RunAt: timePointer(now.Add(time.Hour)), Timezone: "Asia/Shanghai",
 			},
 		},
 	}
@@ -205,9 +281,79 @@ func TestServiceCreateScheduleRejectsInvalidInput(t *testing.T) {
 			if !errors.Is(err, ErrInvalidControlInput) {
 				t.Fatalf("CreateSchedule() error = %v, want ErrInvalidControlInput", err)
 			}
-			if repo.createScheduleInput.TaskID != "" {
+			if repo.createOnceScheduleInput.TaskID != "" ||
+				repo.createCronScheduleInput.TaskID != "" {
 				t.Fatal("repository was called for invalid schedule")
 			}
 		})
 	}
+}
+
+func TestServiceCreateScheduleRejectsInvalidCronInput(t *testing.T) {
+	now := time.Date(2026, time.July, 30, 2, 0, 0, 0, time.UTC)
+	taskID := uuid.NewString()
+	testCases := []struct {
+		name    string
+		command CreateScheduleCommand
+	}{
+		{
+			name:    "missing expression",
+			command: CreateScheduleCommand{TaskID: taskID, ScheduleType: ScheduleTypeCron},
+		},
+		{
+			name: "six fields are rejected",
+			command: CreateScheduleCommand{
+				TaskID: taskID, ScheduleType: ScheduleTypeCron,
+				CronExpression: "0 */5 * * * *",
+			},
+		},
+		{
+			name: "descriptor is rejected",
+			command: CreateScheduleCommand{
+				TaskID: taskID, ScheduleType: ScheduleTypeCron,
+				CronExpression: "@daily",
+			},
+		},
+		{
+			name: "invalid timezone",
+			command: CreateScheduleCommand{
+				TaskID: taskID, ScheduleType: ScheduleTypeCron,
+				CronExpression: "0 9 * * *", Timezone: "Mars/Olympus",
+			},
+		},
+		{
+			name: "local timezone is environment dependent",
+			command: CreateScheduleCommand{
+				TaskID: taskID, ScheduleType: ScheduleTypeCron,
+				CronExpression: "0 9 * * *", Timezone: "Local",
+			},
+		},
+		{
+			name: "run at is mutually exclusive",
+			command: CreateScheduleCommand{
+				TaskID: taskID, ScheduleType: ScheduleTypeCron,
+				CronExpression: "0 9 * * *", RunAt: timePointer(now.Add(time.Hour)),
+			},
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			repo := &fakeControlRepository{}
+			service := NewService(repo)
+			service.now = func() time.Time { return now }
+
+			_, err := service.CreateSchedule(context.Background(), testCase.command)
+			if !errors.Is(err, ErrInvalidControlInput) {
+				t.Fatalf("CreateSchedule() error = %v, want ErrInvalidControlInput", err)
+			}
+			if repo.createCronScheduleInput.TaskID != "" {
+				t.Fatal("repository was called for invalid cron schedule")
+			}
+		})
+	}
+}
+
+func timePointer(value time.Time) *time.Time {
+	return &value
 }

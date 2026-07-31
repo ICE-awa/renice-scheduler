@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -55,6 +56,31 @@ func TestMaterializeDueSchedulesReturnsRepositoryError(t *testing.T) {
 	err := s.materializeDueSchedules(context.Background())
 	if !errors.Is(err, repositoryErr) {
 		t.Fatalf("materializeDueSchedules() error = %v, want %v", err, repositoryErr)
+	}
+}
+
+func TestMaterializeDueSchedulesSkipsClosedInvalidSchedule(t *testing.T) {
+	t.Parallel()
+
+	repo := &fakeExecutionRepository{
+		materializeErrors: []error{
+			fmt.Errorf("schedule schedule-invalid: %w", task.ErrInvalidScheduleConfiguration),
+		},
+		materializeResults: []*task.MaterializedExecution{
+			{
+				ScheduleID: "schedule-valid", ScheduleType: task.ScheduleTypeCron,
+				ExecutionID: "execution-valid", TaskID: "task-valid",
+				ScheduledAt: time.Now().UTC(), Created: true,
+			},
+		},
+	}
+	s := &Scheduler{taskRepo: repo}
+
+	if err := s.materializeDueSchedules(context.Background()); err != nil {
+		t.Fatalf("materializeDueSchedules() error = %v", err)
+	}
+	if got := len(repo.snapshot().materializeInputs); got != 3 {
+		t.Fatalf("MaterializeNextDueSchedule() calls = %d, want 3", got)
 	}
 }
 

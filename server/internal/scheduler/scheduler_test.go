@@ -56,12 +56,13 @@ func (f *fakeWorkerStream) Recv() (
 type fakeExecutionRepository struct {
 	mu sync.Mutex
 
-	scheduled      *task.ScheduledExecution
-	scheduleErr    error
-	markErr        error
-	finalizeErr    error
-	recoverErr     error
-	materializeErr error
+	scheduled         *task.ScheduledExecution
+	scheduleErr       error
+	markErr           error
+	finalizeErr       error
+	recoverErr        error
+	materializeErr    error
+	materializeErrors []error
 
 	finalizeResult     *task.FinalizeExecutionAttemptResult
 	returnNilFinalize  bool
@@ -104,6 +105,13 @@ func (r *fakeExecutionRepository) MaterializeNextDueSchedule(
 	r.mu.Lock()
 	r.materializeInputs = append(r.materializeInputs, input)
 	started := r.materializeStarted
+	if len(r.materializeErrors) > 0 {
+		err := r.materializeErrors[0]
+		r.materializeErrors = r.materializeErrors[1:]
+		r.mu.Unlock()
+		notifyTestChannel(started)
+		return nil, err
+	}
 
 	if len(r.materializeResults) > 0 {
 		result := *r.materializeResults[0]

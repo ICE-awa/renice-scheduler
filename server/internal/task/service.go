@@ -47,9 +47,11 @@ type TriggerManualExecutionCommand struct {
 }
 
 type CreateScheduleCommand struct {
-	TaskID       string
-	ScheduleType string
-	RunAt        time.Time
+	TaskID         string
+	ScheduleType   string
+	CronExpression string
+	RunAt          *time.Time
+	Timezone       string
 }
 
 // Service 负责控制面的业务校验和默认值，不感知 HTTP 或 PostgreSQL。
@@ -211,23 +213,68 @@ func (s *Service) CreateSchedule(
 	taskID = parsedTaskID.String()
 
 	scheduleType := strings.ToLower(strings.TrimSpace(command.ScheduleType))
-	if scheduleType != ScheduleTypeOnce {
-		return nil, invalidControlInput("schedule_type must be once")
-	}
-	if command.RunAt.IsZero() {
-		return nil, invalidControlInput("run_at is required")
-	}
-
 	now := s.now().UTC()
-	runAt := command.RunAt.UTC()
-	if !runAt.After(now) {
-		return nil, invalidControlInput("run_at must be in the future")
-	}
 
-	record, err := s.repo.CreateOnceSchedule(ctx, CreateOnceScheduleInput{
-		TaskID: taskID,
-		RunAt:  runAt,
-	})
+	var record *ScheduleRecord
+	switch scheduleType {
+	case ScheduleTypeOnce:
+		if command.RunAt == nil || command.RunAt.IsZero() {
+			return nil, invalidControlInput("run_at is required for once schedule")
+		}
+		if strings.TrimSpace(command.CronExpression) != "" {
+			return nil, invalidControlInput("cron_expression is not allowed for once schedule")
+		}
+		if strings.TrimSpace(command.Timezone) != "" {
+			return nil, invalidControlInput("timezone is not allowed for once schedule")
+		}
+
+		runAt := command.RunAt.UTC()
+		if !runAt.After(now) {
+			return nil, invalidControlInput("run_at must be in the future")
+		}
+
+		record, err = s.repo.CreateOnceSchedule(ctx, CreateOnceScheduleInput{
+			TaskID: taskID,
+			RunAt:  runAt,
+		})
+
+	case ScheduleTypeCron:
+		if command.RunAt != nil {
+			return nil, invalidControlInput("run_at is not allowed for cron schedule")
+		}
+
+		expression := normalizeCronExpression(command.CronExpression)
+		if !utf8.ValidString(expression) || len(expression) > maxCronExpressionBytes {
+			return nil, invalidControlInput(
+				fmt.Sprintf("cron_expression must be valid UTF-8 and at most %d bytes", maxCronExpressionBytes),
+			)
+		}
+
+		timezone := strings.TrimSpace(command.Timezone)
+		if timezone == "" {
+			timezone = DefaultScheduleTimezone
+		}
+		if !utf8.ValidString(timezone) || len(timezone) > maxScheduleTimezoneBytes {
+			return nil, invalidControlInput(
+				fmt.Sprintf("timezone must be valid UTF-8 and at most %d bytes", maxScheduleTimezoneBytes),
+			)
+		}
+
+		nextRunAt, scheduleErr := nextCronRun(expression, timezone, now)
+		if scheduleErr != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidControlInput, scheduleErr)
+		}
+
+		record, err = s.repo.CreateCronSchedule(ctx, CreateCronScheduleInput{
+			TaskID:         taskID,
+			CronExpression: expression,
+			Timezone:       timezone,
+			NextRunAt:      nextRunAt,
+		})
+
+	default:
+		return nil, invalidControlInput("schedule_type must be once or cron")
+	}
 	if err != nil {
 		return nil, err
 	}

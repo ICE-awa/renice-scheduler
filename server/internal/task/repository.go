@@ -7,17 +7,18 @@ import (
 )
 
 var (
-	ErrTaskNotFound           = errors.New("task not found")
-	ErrExecutionNotFound      = errors.New("execution not found")
-	ErrNoDueSchedule          = errors.New("no due schedule")
-	ErrTaskUnavailable        = errors.New("task is disabled or archived")
-	ErrIdempotencyConflict    = errors.New("idempotency key belongs to another request")
-	ErrNoPendingExecution     = errors.New("no pending execution")
-	ErrInvalidTransitionInput = errors.New("invalid transition input")
-	ErrAttemptStateConflict   = errors.New("attempt state conflict")
-	ErrExecutionStateConflict = errors.New("execution state conflict")
-	ErrInvalidTerminalStatus  = errors.New("invalid terminal status")
-	ErrNoRecoverableAttempt   = errors.New("no recoverable attempt")
+	ErrTaskNotFound                 = errors.New("task not found")
+	ErrExecutionNotFound            = errors.New("execution not found")
+	ErrNoDueSchedule                = errors.New("no due schedule")
+	ErrInvalidScheduleConfiguration = errors.New("invalid schedule configuration")
+	ErrTaskUnavailable              = errors.New("task is disabled or archived")
+	ErrIdempotencyConflict          = errors.New("idempotency key belongs to another request")
+	ErrNoPendingExecution           = errors.New("no pending execution")
+	ErrInvalidTransitionInput       = errors.New("invalid transition input")
+	ErrAttemptStateConflict         = errors.New("attempt state conflict")
+	ErrExecutionStateConflict       = errors.New("execution state conflict")
+	ErrInvalidTerminalStatus        = errors.New("invalid terminal status")
+	ErrNoRecoverableAttempt         = errors.New("no recoverable attempt")
 )
 
 type CreateTaskInput struct {
@@ -132,6 +133,11 @@ type ControlRepository interface {
 	CreateOnceSchedule(
 		ctx context.Context,
 		input CreateOnceScheduleInput,
+	) (*ScheduleRecord, error)
+
+	CreateCronSchedule(
+		ctx context.Context,
+		input CreateCronScheduleInput,
 	) (*ScheduleRecord, error)
 
 	GetExecutionDetail(
