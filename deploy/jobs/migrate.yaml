@@ -15,7 +15,7 @@ spec:
       restartPolicy: Never
       containers:
         - name: migrate
-          image: renice-scheduler-server:dev-0.0.1
+          image: renice-scheduler-server:dev-0.0.2
           imagePullPolicy: IfNotPresent
           command: ["./migrate"]
           envFrom:

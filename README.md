@@ -118,6 +118,15 @@ curl http://127.0.0.1:8080/api/v1/executions/<execution_id> \
   -H "Authorization: Bearer ${ADMIN_API_KEY}"
 ```
 
+## Worker 故障恢复实验
+
+仓库提供了一个可重复的故障注入脚本：它会在 attempt 运行期间强制删除对应的
+Worker Pod，并验证 deadline recovery、重试 attempt、fencing token 递增和手动触发
+幂等性。该脚本具有破坏性，只能在开发或专用实验集群运行。
+
+实验前置条件、命令、断言和证据文件说明见
+[`docs/worker-failure-recovery.md`](docs/worker-failure-recovery.md)。
+
 如需使用 Argo CD 部署，则需要先创建 namespace 并下载 ArgoCD
 ```bash
 kubectl create namespace argocd --dry-run=client -o yaml | kubectl apply -f -
