@@ -39,6 +39,7 @@ type workerConn struct {
 }
 
 const (
+	defaultEtcdDialTimeout      = 5 * time.Second
 	defaultAssignmentAckTimeout = 3 * time.Second
 	defaultResultPersistTimeout = 5 * time.Second
 	defaultRecoveryTimeout      = 5 * time.Second
@@ -58,6 +59,14 @@ var (
 	ErrNoIdleWorker              = errors.New("no idle workers")
 	ErrTaskRepositoryUnavailable = errors.New("task repository unavailable")
 )
+
+func normalizeSchedulerID(id string) (string, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return "", ErrSchedulerIDRequired
+	}
+	return id, nil
+}
 
 type workerStream interface {
 	Send(*workerv1.SchedulerMessage) error
@@ -85,13 +94,16 @@ func NewScheduler(
 	endpoints []string,
 	taskRepo task.ExecutionRepository,
 ) (*Scheduler, error) {
-	id = strings.TrimSpace(id)
-	if id == "" {
-		return nil, ErrSchedulerIDRequired
+	var err error
+	id, err = normalizeSchedulerID(id)
+	if err != nil {
+		return nil, err
 	}
 
 	client, err := clientv3.New(clientv3.Config{
-		Endpoints: endpoints,
+		Endpoints:        endpoints,
+		DialTimeout:      defaultEtcdDialTimeout,
+		RejectOldCluster: true,
 	})
 	if err != nil {
 		return nil, err

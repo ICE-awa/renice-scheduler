@@ -43,6 +43,11 @@ scripts/fault/etcd-member-failover.sh
 3. `renice-scheduler-etcd` StatefulSet：三个有固定 ordinal 和独立 PVC 的 member。
 4. PodDisruptionBudget：对 voluntary eviction 保持至少两个可用 member。
 
+当前清单固定使用 `quay.io/coreos/etcd:v3.6.12`，并通过 multi-arch manifest digest
+锁定镜像内容；它与 Go 的 `client/v3 v3.6.12` 保持同一版本。Scheduler 和 Worker
+启用了 `RejectOldCluster`，连接低于 client 支持窗口的 etcd 时会直接启动失败，避免
+版本漂移被延迟到运行期才暴露。
+
 三个稳定身份为：
 
 ```text
@@ -55,7 +60,7 @@ StatefulSet 使用 `podManagementPolicy: Parallel`。原因是静态三成员集
 
 PodDisruptionBudget 只限制 drain、eviction 等自愿中断，不能阻止管理员直接执行 `kubectl delete pod`。故障脚本正是故意绕过 PDB 来验证真实的进程丢失路径。
 
-## 3. 从旧单成员集群升级
+## 3. 从旧 etcd 集群升级
 
 ### 3.1 为什么不能直接把 replicas 改成 3
 
@@ -66,6 +71,12 @@ PodDisruptionBudget 只限制 drain、eviction 等自愿中断，不能阻止管
 - 两边 cluster ID 和成员表不一致，无法组成同一个 quorum。
 
 另外，StatefulSet 的 `serviceName` 和 `podManagementPolicy` 不能原地修改。因此从仓库旧版单成员配置升级时，需要进行一次开发环境重建。
+
+如果开发集群已经运行过旧清单中的三成员 `v3.4.13`，同样不要直接让 `v3.6.12`
+读取旧 PVC。etcd 只支持逐个 minor 的滚动升级；本项目的 etcd 只保存可重建的
+election 和 Worker lease，因此开发环境仍使用下一节的停应用、删除 etcd PVC、重建
+集群流程。需要保留业务数据的生产集群必须按 `3.4 -> 3.5 -> 3.6` 逐级升级，不能使用
+这里的删除 PVC 方案。
 
 ### 3.2 一次性重建命令
 
@@ -180,7 +191,7 @@ kubectl get pods -n renice-scheduler \
 
 ```bash
 kubectl exec -n renice-scheduler renice-scheduler-etcd-0 -- \
-  env ETCDCTL_API=3 etcdctl \
+  /usr/local/bin/etcdctl \
   --endpoints=http://renice-scheduler-etcd-0.renice-scheduler-etcd-peer:2379,http://renice-scheduler-etcd-1.renice-scheduler-etcd-peer:2379,http://renice-scheduler-etcd-2.renice-scheduler-etcd-peer:2379 \
   endpoint status --cluster --write-out=table
 ```
@@ -235,6 +246,7 @@ export API_BASE_URL='https://scheduler.example.com'
   -> 给 Leader Pod 添加临时 finalizer
   -> 再次确认 Leader 未变化
   -> 删除 Leader Pod，暂缓同名 replacement 创建
+  -> 确认旧容器已终止，且旧 endpoint 从 survivor 内不可达
   -> 只查询两个 survivor endpoint
   -> 验证新 Raft Leader、Scheduler election、Worker registry
   -> 在两成员 quorum 上执行临时 KV put/get
@@ -282,8 +294,10 @@ tmp/fault-etcd-member-failover/<run-id>/
 summary.outcome == "passed"
 old_raft_leader.member_id != new_raft_leader.member_id
 after.raft.reachable_endpoint_count == 2
+after.degraded_check.old_leader_process_stopped == true
+after.degraded_check.old_leader_endpoint_unreachable == true
 recovered.raft.reachable_endpoint_count == 3
-summary.assertions 中九项均为 true
+summary.assertions 中十项均为 true
 execution-final.status == "success"
 ```
 
@@ -301,9 +315,61 @@ execution-final.status == "success"
 
 ## 9. 实测记录
 
-第 3.3 节记录了三成员重建与启动验证。本节记录 2026-07-31 使用最终版脚本完成的
-Raft Leader 故障注入；所有数字都来自
-`tmp/fault-etcd-member-failover/20260731T110645Z-3876/`，没有使用人工估算值。
+第 3.3 节记录了早期三成员重建与启动验证。本节分别保留 `v3.6.12` 最新复测和
+`v3.4.13` 历史运行，所有数字均来自脚本生成的原始证据，没有使用人工估算值。
+
+### 9.1 etcd v3.6.12 最新复测
+
+本次证据位于：
+
+```text
+tmp/fault-etcd-member-failover/20260731T145958Z-5286/
+```
+
+| 项目 | 实测值 |
+| --- | --- |
+| 实验时间 | 2026-07-31 15:00:58 - 15:02:27 UTC（北京时间 23:00:58 - 23:02:27） |
+| 源码状态 | 基于 HEAD `5de9202` 的当前未提交工作区，包含 `v3.6.12` 清单、client 防护和故障脚本修复 |
+| Kubernetes 环境 | Docker Desktop 单节点；client `v1.34.1`，server `v1.34.3` |
+| etcd 镜像 | `quay.io/coreos/etcd:v3.6.12`，digest `sha256:702d7b4881c6da8e66ae010cb9fb11b20076d4842da63fa2259425e5a351f5b6` |
+| etcd cluster ID | `17987244207624650189` |
+| 旧 Raft Leader | `renice-scheduler-etcd-2` / `5319826273615f63` |
+| 新 Raft Leader | `renice-scheduler-etcd-1` / `3d35ddbda92c32d7` |
+| 删除到脚本观测到新 Leader | `35640 ms` |
+| 删除到脚本观测到 3/3 healthy | `71153 ms` |
+| 两成员窗口 | 旧 Leader 进程已终止、旧 endpoint 不可达，两个 survivor 上的线性一致 KV put/get 成功 |
+| Scheduler election / Worker registry | 故障前和两成员窗口均为 3 个 Scheduler candidate、3 个 Worker |
+| replacement | Pod UID `c685ef29-ab7d-4fe6-bdc4-a66a8b832f5a -> 9984b011-5541-4b45-b96f-e13bb5c85662`；PVC UID `604a015a-780a-43b9-a2ec-f53bd32277b6` 与 member ID 保持不变 |
+| 恢复后 execution | `e70aacad-0f3d-4dd1-8193-18e952491f78`，attempt 1 / fencing token 16 / HTTP 200 / `success` |
+| 最终断言 | `summary.outcome=passed`，十项 assertion 全部为 `true` |
+
+时间线：
+
+```text
+15:00:58.817Z  删除 etcd-2（旧 Raft Leader）
+15:01:34.457Z  观测到 etcd-1 成为新 Leader
+                旧进程已终止、旧 endpoint 不可达，临时 KV put/get 成功
+15:01:39Z      解除临时 finalizer，允许 StatefulSet 创建 replacement
+15:02:09.970Z  etcd-2 复用原 PVC/member ID 回归，3/3 endpoint healthy
+15:02:20.267Z  恢复后的 HTTP execution 与 attempt 均为 success
+15:02:27Z      脚本输出 outcome=passed
+```
+
+实验结束后再次核对：etcd、Scheduler、Worker 均为 `3/3 Ready`，三个 endpoint 都报告
+`v3.6.12` 且只有一个 Leader；所有 etcd Pod 均无 finalizer 和 deletion timestamp，
+`/fault/` 下没有残留临时 key。`35640 ms` 与 `71153 ms` 包含脚本轮询、Kubernetes
+查询和快照采集开销，只能解释为本次脚本的观测上界，不能当作纯 Raft 选举延迟。
+
+### 9.2 etcd v3.4.13 历史对照
+
+以下数据来自：
+
+```text
+tmp/fault-etcd-member-failover/20260731T110645Z-3876/
+```
+
+该历史运行尚未把“旧 endpoint 不可达”作为独立断言，因此只有九项 assertion。保留
+这组数据用于对照，不把它冒充为新版复测结果。
 
 | 项目 | 实测值 |
 | --- | --- |
@@ -321,7 +387,7 @@ Raft Leader 故障注入；所有数字都来自
 | replacement | Pod UID 改变，PVC UID `42e2b3c9-0459-4b1a-a7f4-4a6c61db3255` 与 member ID `5319826273615f63` 保持不变 |
 | 恢复后 execution | `08f44b77-0ab8-4eb7-ae68-3bed5b23c15c`，attempt 1 / fencing token 15 / HTTP 200 / `success` |
 
-### 9.1 时间线与状态对账
+### 9.3 v3.4.13 时间线与状态对账
 
 ```text
 11:07:01.682Z  删除 etcd-2（旧 Raft Leader）
@@ -351,7 +417,7 @@ Raft Leader 故障注入；所有数字都来自
 `renice-scheduler-worker-7b7d67955c-cwx9t` 返回 HTTP 200，最终 execution 与 attempt
 都为 `success`。该第三方目标只用于功能 smoke test，不用于声明外部服务 SLA。
 
-### 9.2 脚本迭代中发现的问题
+### 9.4 脚本迭代中发现的问题
 
 首次正式运行前后的失败均发生在删除 Leader 之前，没有修改 etcd 集群：
 
@@ -365,13 +431,17 @@ Raft Leader 故障注入；所有数字都来自
    `11:07:08.514 - 11:07:01.682 = 6832 ms` 可以严格对账。
 4. etcd lease ID 是 `uint64`，经 JSON number 和 `jq` 可能丢失低位。lease ID 不参与
    本实验断言，最终证据只保留 candidate/worker 的 key、身份、地址和数量。
+5. etcd `v3.6` 的 `endpoint status --write-out=simple` 在旧版列中间新增了
+   `StorageVersion`、`DBSizeInUse`、`Quota` 等字段，按固定列序解析会把 DB size 误认为
+   `is_leader`。当前脚本改为按 `--write-out=fields` 的字段名读取，再通过 endpoint Pod
+   名与 member list 的精确十六进制 ID 建立映射，避免版本增加列时发生静默错位。
 
-最终 `summary.json` 的九项 assertion 全部为 `true`，并已分别与三阶段快照和
-`execution-final.json` 对账。本次结果证明的是当前单节点 Kubernetes 环境中的 member
-进程故障容忍和应用恢复，不等价于物理节点高可用，也不能据单次运行声明 P50/P95/P99
-或生产 SLA。
+最新 `v3.6.12` 复测的十项 assertion 和历史 `v3.4.13` 运行的九项 assertion 均为
+`true`，并已分别与对应三阶段快照和 `execution-final.json` 对账。结果证明的是当前
+单节点 Kubernetes 环境中的 member 进程故障容忍和应用恢复，不等价于物理节点高可用，
+也不能据单次运行声明 P50/P95/P99 或生产 SLA。
 
-完整原始证据位于：
+历史运行的完整原始证据位于：
 
 ```text
 tmp/fault-etcd-member-failover/20260731T110645Z-3876/

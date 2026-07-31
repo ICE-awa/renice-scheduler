@@ -26,21 +26,16 @@ func TestNewSchedulerRequiresID(t *testing.T) {
 	}
 }
 
-func TestNewSchedulerTrimsID(t *testing.T) {
+func TestNormalizeSchedulerIDTrimsWhitespace(t *testing.T) {
 	t.Parallel()
 
-	s, err := NewScheduler(
-		"  "+testSchedulerID+"  ",
-		[]string{"http://127.0.0.1:2379"},
-		nil,
-	)
+	id, err := normalizeSchedulerID("  " + testSchedulerID + "  ")
 	if err != nil {
-		t.Fatalf("NewScheduler() error = %v", err)
+		t.Fatalf("normalizeSchedulerID() error = %v", err)
 	}
-	t.Cleanup(s.Close)
 
-	if s.id != testSchedulerID {
-		t.Fatalf("Scheduler id = %q, want %q", s.id, testSchedulerID)
+	if id != testSchedulerID {
+		t.Fatalf("normalized Scheduler id = %q, want %q", id, testSchedulerID)
 	}
 }
 

@@ -230,7 +230,7 @@ fi
 
 kubectl -n "$NAMESPACE" exec "$ETCD_POD" \
 	--request-timeout="${API_QUERY_TIMEOUT_SECONDS}s" -- \
-	env ETCDCTL_API=3 etcdctl \
+	/usr/local/bin/etcdctl \
 	--endpoints=http://127.0.0.1:2379 \
 	--command-timeout=5s endpoint health >/dev/null ||
 	fail "etcdctl is not available in Pod ${ETCD_POD}"
@@ -238,7 +238,7 @@ kubectl -n "$NAMESPACE" exec "$ETCD_POD" \
 get_election_snapshot() {
 	kubectl -n "$NAMESPACE" exec "$ETCD_POD" \
 		--request-timeout="${API_QUERY_TIMEOUT_SECONDS}s" -- \
-		env ETCDCTL_API=3 etcdctl \
+		/usr/local/bin/etcdctl \
 		--endpoints=http://127.0.0.1:2379 \
 		--command-timeout=5s \
 		get "$ELECTION_PREFIX" --prefix --write-out=json

@@ -13,9 +13,13 @@ type Registry struct {
 	client *clientv3.Client
 }
 
+const defaultEtcdDialTimeout = 5 * time.Second
+
 func NewRegistry(endpoints []string) (*Registry, error) {
 	client, err := clientv3.New(clientv3.Config{
-		Endpoints: endpoints,
+		Endpoints:        endpoints,
+		DialTimeout:      defaultEtcdDialTimeout,
+		RejectOldCluster: true,
 	})
 	if err != nil {
 		return nil, err

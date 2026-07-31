@@ -125,23 +125,33 @@ stop_port_forward() {
 # 只删除本脚本添加的 finalizer，不覆盖 Pod 上可能存在的其他 finalizer。
 release_replacement_hold() {
 	[[ "$HOLD_APPLIED" == "true" ]] || return 0
-	local pod_json index patch
+	local attempt pod_json index patch
 
 	for ((attempt = 1; attempt <= 10; attempt++)); do
-		pod_json="$(kubectl get pod -n "$NAMESPACE" "$HOLD_POD" \
+		if ! pod_json="$(kubectl get pod -n "$NAMESPACE" "$HOLD_POD" \
 			--ignore-not-found -o json \
-			--request-timeout="${API_QUERY_TIMEOUT_SECONDS}s" 2>/dev/null || true)"
+			--request-timeout="${API_QUERY_TIMEOUT_SECONDS}s" 2>/dev/null)"; then
+			# API Server 超时或断连不等于 Pod 已消失，保留清理责任并重试。
+			sleep 1
+			continue
+		fi
+
+		# --ignore-not-found 成功但没有输出，才表示 Pod 已经不存在。
 		if [[ -z "$pod_json" ]]; then
 			HOLD_APPLIED="false"
 			return 0
 		fi
 
-		index="$(jq -r --arg finalizer "$HOLD_FINALIZER" '
+		if ! index="$(jq -r --arg finalizer "$HOLD_FINALIZER" '
 			(.metadata.finalizers // [])
 			| to_entries[]
 			| select(.value == $finalizer)
 			| .key
-		' <<<"$pod_json" | jq -s -r 'first // empty')"
+		' <<<"$pod_json" 2>/dev/null | jq -s -r 'first // empty')"; then
+			# 响应不是有效 JSON 时也不能假定 finalizer 已被移除。
+			sleep 1
+			continue
+		fi
 		if [[ -z "$index" ]]; then
 			HOLD_APPLIED="false"
 			return 0
@@ -279,7 +289,7 @@ etcd_exec() {
 	shift 2
 	kubectl exec -n "$NAMESPACE" "$pod" \
 		--request-timeout="${API_QUERY_TIMEOUT_SECONDS}s" -- \
-		env ETCDCTL_API=3 etcdctl \
+		/usr/local/bin/etcdctl \
 		--endpoints="$endpoints" \
 		--dial-timeout="${API_QUERY_TIMEOUT_SECONDS}s" \
 		--command-timeout="${API_QUERY_TIMEOUT_SECONDS}s" \
@@ -326,51 +336,91 @@ trim_whitespace() {
 }
 
 # etcd 的 member ID 是 uint64。etcdctl JSON 把它输出成 JSON number，而 jq
-# 使用 IEEE-754 double，可能丢失低位；simple 输出中的十六进制 ID 则是精确字符串。
-parse_endpoint_status_simple() {
+# 使用 IEEE-754 double，可能丢失低位。fields 输出会保留完整十进制文本，
+# 再通过 endpoint 中的 Pod 名与 member list 的精确十六进制 ID 建立映射。
+#
+# 不再解析 simple 的固定列位置：etcd 3.6 在 3.4 的输出中间新增了
+# StorageVersion、DBSizeInUse、Quota 等列，依赖列序会把 DB size 误当成 Leader。
+parse_endpoint_status_fields() {
 	local input="$1"
 	local items='[]' line item
-	local endpoint member_id version db_size is_leader is_learner
-	local raft_term raft_index raft_applied_index errors
+	local endpoint="" member_id_decimal="" leader_decimal=""
+	local version="" db_size="" is_leader="" is_learner=""
+	local raft_term="" raft_index="" raft_applied_index="" errors='[]'
 
+	# 末尾补一个空行，让最后一个 endpoint 也走统一的 flush 分支。
 	while IFS= read -r line; do
-		[[ -n "$line" ]] || continue
-		IFS=',' read -r \
-			endpoint member_id version db_size is_leader is_learner \
-			raft_term raft_index raft_applied_index errors <<<"$line"
+		if [[ -n "$line" ]]; then
+			case "$line" in
+				'"MemberID" : '*)
+					member_id_decimal="$(trim_whitespace "${line#* : }")"
+					;;
+				'"Leader" : '*)
+					leader_decimal="$(trim_whitespace "${line#* : }")"
+					;;
+				'"Version" : '*)
+					version="$(jq -er 'select(type == "string")' <<<"${line#* : }")"
+					;;
+				'"DBSize" : '*)
+					db_size="$(trim_whitespace "${line#* : }")"
+					;;
+				'"IsLearner" : '*)
+					is_learner="$(trim_whitespace "${line#* : }")"
+					;;
+				'"RaftTerm" : '*)
+					raft_term="$(trim_whitespace "${line#* : }")"
+					;;
+				'"RaftIndex" : '*)
+					raft_index="$(trim_whitespace "${line#* : }")"
+					;;
+				'"RaftAppliedIndex" : '*)
+					raft_applied_index="$(trim_whitespace "${line#* : }")"
+					;;
+				'"Errors" : '*)
+					errors="$(trim_whitespace "${line#* : }")"
+					;;
+				'"Endpoint" : '*)
+					endpoint="$(jq -er 'select(type == "string")' <<<"${line#* : }")"
+					;;
+			esac
+			continue
+		fi
 
-		endpoint="$(trim_whitespace "$endpoint")"
-		member_id="$(trim_whitespace "$member_id")"
-		version="$(trim_whitespace "$version")"
-		db_size="$(trim_whitespace "$db_size")"
-		is_leader="$(trim_whitespace "$is_leader")"
-		is_learner="$(trim_whitespace "$is_learner")"
-		raft_term="$(trim_whitespace "$raft_term")"
-		raft_index="$(trim_whitespace "$raft_index")"
-		raft_applied_index="$(trim_whitespace "$raft_applied_index")"
-		errors="$(trim_whitespace "${errors:-}")"
-
-		[[ "$member_id" =~ ^[0-9a-fA-F]+$ ]] ||
-			fail "invalid member ID in endpoint status: ${member_id}"
-		[[ "$is_leader" == "true" || "$is_leader" == "false" ]] ||
-			fail "invalid is_leader value in endpoint status: ${is_leader}"
+		# fields 以空行分隔 endpoint；连续空行不产生空记录。
+		[[ -n "$endpoint" ]] || continue
+		[[ "$member_id_decimal" =~ ^[0-9]+$ ]] ||
+			fail "invalid member ID in endpoint status: ${member_id_decimal}"
+		[[ "$leader_decimal" =~ ^[0-9]+$ ]] ||
+			fail "invalid Leader ID in endpoint status: ${leader_decimal}"
+		[[ "$db_size" =~ ^[0-9]+$ ]] ||
+			fail "invalid DB size in endpoint status: ${db_size}"
 		[[ "$is_learner" == "true" || "$is_learner" == "false" ]] ||
 			fail "invalid is_learner value in endpoint status: ${is_learner}"
+		[[ "$raft_term" =~ ^[0-9]+$ && "$raft_index" =~ ^[0-9]+$ &&
+			"$raft_applied_index" =~ ^[0-9]+$ ]] ||
+			fail "invalid Raft counters in endpoint status"
+		jq -e 'type == "array"' >/dev/null <<<"$errors" ||
+			fail "invalid errors value in endpoint status: ${errors}"
+
+		is_leader="false"
+		[[ "$member_id_decimal" == "$leader_decimal" ]] && is_leader="true"
 
 		item="$(jq -n \
 			--arg endpoint "$endpoint" \
-			--arg member_id "${member_id,,}" \
+			--arg member_id_decimal "$member_id_decimal" \
+			--arg leader_decimal "$leader_decimal" \
 			--arg version "$version" \
-			--arg db_size "$db_size" \
+			--argjson db_size "$db_size" \
 			--argjson is_leader "$is_leader" \
 			--argjson is_learner "$is_learner" \
-			--arg raft_term "$raft_term" \
-			--arg raft_index "$raft_index" \
-			--arg raft_applied_index "$raft_applied_index" \
-			--arg errors "$errors" '
+			--argjson raft_term "$raft_term" \
+			--argjson raft_index "$raft_index" \
+			--argjson raft_applied_index "$raft_applied_index" \
+			--argjson errors "$errors" '
 			{
 				endpoint: $endpoint,
-				member_id: $member_id,
+				member_id_decimal: $member_id_decimal,
+				leader_decimal: $leader_decimal,
 				version: $version,
 				db_size: $db_size,
 				is_leader: $is_leader,
@@ -378,11 +428,23 @@ parse_endpoint_status_simple() {
 				raft_term: $raft_term,
 				raft_index: $raft_index,
 				raft_applied_index: $raft_applied_index,
-				errors: (if $errors == "" then null else $errors end)
+				errors: $errors
 			}
 		')"
 		items="$(jq --argjson item "$item" '. + [$item]' <<<"$items")"
-	done <<<"$input"
+
+		endpoint=""
+		member_id_decimal=""
+		leader_decimal=""
+		version=""
+		db_size=""
+		is_leader=""
+		is_learner=""
+		raft_term=""
+		raft_index=""
+		raft_applied_index=""
+		errors='[]'
+	done < <(printf '%s\n\n' "$input")
 
 	jq -e 'length > 0' >/dev/null <<<"$items" ||
 		fail "endpoint status returned no rows"
@@ -494,14 +556,23 @@ normalize_workers() {
 collect_snapshot() {
 	local executor_pod="$1"
 	local endpoints="$2"
-	local status_simple members_simple member_fields
+	local status_fields members_simple member_fields
 	local status members cluster_id pods election workers observed_at
 
-	status_simple="$(etcd_exec "$executor_pod" "$endpoints" endpoint status --write-out=simple)"
+	status_fields="$(etcd_exec "$executor_pod" "$endpoints" endpoint status --write-out=fields)"
 	members_simple="$(etcd_exec "$executor_pod" "$endpoints" member list --write-out=simple)"
 	member_fields="$(etcd_exec "$executor_pod" "$endpoints" member list --write-out=fields)"
-	status="$(parse_endpoint_status_simple "$status_simple")"
 	members="$(parse_member_list_simple "$members_simple")"
+	status="$(parse_endpoint_status_fields "$status_fields")"
+	status="$(jq --argjson members "$members" '
+		map(
+			. as $status
+			| ($status.endpoint | capture("^https?://(?<pod>[^.:/]+)").pod) as $pod
+			| ([$members[] | select(.name == $pod) | .id][0]
+				// error("endpoint has no matching member: " + $status.endpoint)) as $member_id
+			| . + {member_id: $member_id}
+		)
+	' <<<"$status")"
 	cluster_id="$(parse_cluster_id_fields "$member_fields")"
 	# Windows 对单个进程的命令行长度有限。完整 Pod JSON 包含容器状态、镜像等大量
 	# 无关字段，直接作为 jq --argjson 参数会触发 "Argument list too long"；先裁剪为
@@ -513,7 +584,12 @@ collect_snapshot() {
 				uid: .metadata.uid,
 				deletion_timestamp: (.metadata.deletionTimestamp // null),
 				phase: .status.phase,
-				ready: any(.status.containerStatuses[]?; .ready == true)
+				ready: any(.status.containerStatuses[]?; .ready == true),
+				containers_terminated: (
+					(.status.containerStatuses // []) as $statuses
+					| ($statuses | length) > 0
+					and all($statuses[]; .state.terminated != null)
+				)
 			}
 		] | sort_by(.name)')"
 	election="$(etcd_exec "$executor_pod" "$endpoints" \
@@ -605,6 +681,28 @@ assert_cluster_snapshot() {
 		fail "${phase} snapshot does not satisfy cluster, election, or worker-registry invariants"
 }
 
+assert_old_leader_stopped_snapshot() {
+	local snapshot="$1"
+
+	jq -e \
+		--arg pod "$OLD_LEADER_POD" \
+		--arg uid "$OLD_LEADER_UID" '
+		any(
+			.pods[];
+			.name == $pod
+			and .uid == $uid
+			and .deletion_timestamp != null
+			and .ready == false
+			and (
+				.phase == "Succeeded"
+				or .phase == "Failed"
+				or .containers_terminated == true
+			)
+		)
+	' >/dev/null <<<"$snapshot" ||
+		fail "degraded snapshot does not prove that the old Leader process stopped"
+}
+
 member_id_for_pod() {
 	local snapshot="$1"
 	local pod="$2"
@@ -644,20 +742,61 @@ add_replacement_hold() {
 		--request-timeout="${API_QUERY_TIMEOUT_SECONDS}s" >/dev/null
 }
 
+old_leader_process_stopped() {
+	local pod_json
+	if ! pod_json="$(kubectl get pod -n "$NAMESPACE" "$OLD_LEADER_POD" -o json \
+		--request-timeout="${API_QUERY_TIMEOUT_SECONDS}s" 2>/dev/null)"; then
+		return 1
+	fi
+
+	jq -e \
+		--arg uid "$OLD_LEADER_UID" '
+		.metadata.uid == $uid
+		and .metadata.deletionTimestamp != null
+		and (
+			.status.phase == "Succeeded"
+			or .status.phase == "Failed"
+			or (
+				((.status.containerStatuses // []) | length) > 0
+				and all(.status.containerStatuses[]; .state.terminated != null)
+			)
+		)
+	' >/dev/null 2>&1 <<<"$pod_json"
+}
+
 wait_for_two_survivors() {
 	local deadline=$((SECONDS + WAIT_TIMEOUT_SECONDS))
-	local ready_count deletion_timestamp
+	local ready_pods ready_count executor_pod
+	local old_endpoint
+	old_endpoint="$(etcd_endpoint_for_pod "$OLD_LEADER_POD")"
 	while ((SECONDS < deadline)); do
-		ready_count="$(ready_etcd_pods_json | jq 'length')"
-		deletion_timestamp="$(kubectl get pod -n "$NAMESPACE" "$OLD_LEADER_POD" \
-			-o jsonpath='{.metadata.deletionTimestamp}' \
-			--request-timeout="${API_QUERY_TIMEOUT_SECONDS}s" 2>/dev/null || true)"
-		if [[ "$ready_count" == "2" && -n "$deletion_timestamp" ]]; then
-			return 0
+		if ! ready_pods="$(ready_etcd_pods_json 2>/dev/null)" ||
+			! ready_count="$(jq -er 'length' <<<"$ready_pods" 2>/dev/null)"; then
+			sleep "$POLL_INTERVAL_SECONDS"
+			continue
+		fi
+
+		if [[ "$ready_count" == "2" ]] && old_leader_process_stopped; then
+			if ! executor_pod="$(jq -r --arg old "$OLD_LEADER_POD" '
+				[.[] | select(. != $old)] | first // empty
+			' <<<"$ready_pods" 2>/dev/null)"; then
+				sleep "$POLL_INTERVAL_SECONDS"
+				continue
+			fi
+
+			# 先证明 kubectl exec 和 survivor 本地 endpoint 正常，再要求旧 endpoint 失败；
+			# 避免把 API Server 的瞬时断连误判成旧 Leader 已不可达。
+			if [[ -n "$executor_pod" ]] &&
+				etcd_exec "$executor_pod" "$(etcd_endpoint_for_pod "$executor_pod")" \
+					endpoint health >/dev/null 2>&1 &&
+				! etcd_exec "$executor_pod" "$old_endpoint" \
+					endpoint health >/dev/null 2>&1; then
+				return 0
+			fi
 		fi
 		sleep "$POLL_INTERVAL_SECONDS"
 	done
-	fail "timed out waiting for the old Leader to stop while two survivors stay Ready"
+	fail "timed out waiting for the old Leader process and endpoint to stop while two survivors stay Ready"
 }
 
 wait_for_new_raft_leader() {
@@ -875,6 +1014,7 @@ log "waiting for the two surviving members to elect a different Raft Leader"
 wait_for_new_raft_leader "$executor_pod" "$survivors"
 after_json="$AFTER_JSON"
 assert_cluster_snapshot "$after_json" 2 "degraded"
+assert_old_leader_stopped_snapshot "$after_json"
 
 log "verifying a linearizable write and read while one member is unavailable"
 etcd_exec "$executor_pod" "$survivors" put "$TEMP_KEY" "$TEMP_VALUE" >/dev/null
@@ -886,10 +1026,14 @@ after_json="$(jq \
 	--arg delete_at "$DELETE_AT" \
 	--arg new_leader_observed_at "$NEW_LEADER_OBSERVED_AT" \
 	--arg temporary_key "$TEMP_KEY" \
-	--arg temporary_value "$TEMP_VALUE" '
+	--arg temporary_value "$TEMP_VALUE" \
+	--arg old_leader_endpoint "$(etcd_endpoint_for_pod "$OLD_LEADER_POD")" '
 	.degraded_check = {
 		delete_at: $delete_at,
 		new_leader_observed_at: $new_leader_observed_at,
+		old_leader_process_stopped: true,
+		old_leader_endpoint: $old_leader_endpoint,
+		old_leader_endpoint_unreachable: true,
 		temporary_key: $temporary_key,
 		temporary_value: $temporary_value,
 		linearizable_write_read_succeeded: true
@@ -1028,6 +1172,7 @@ summary="$(jq -n \
 		business_execution_id: $execution_id,
 		assertions: {
 			three_distinct_members_before_fault: true,
+			old_leader_process_and_endpoint_unavailable: true,
 			two_member_quorum_remained_available: true,
 			new_raft_leader_elected: true,
 			degraded_linearizable_write_read_succeeded: true,

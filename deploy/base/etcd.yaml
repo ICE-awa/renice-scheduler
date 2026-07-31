@@ -62,20 +62,18 @@ spec:
                     app: renice-scheduler-etcd
       containers:
         - name: etcd
-          image: rancher/etcd:v3.4.13
-          command: ["/bin/sh", "-ec"]
+          image: quay.io/coreos/etcd:v3.6.12@sha256:702d7b4881c6da8e66ae010cb9fb11b20076d4842da63fa2259425e5a351f5b6
+          command: ["/usr/local/bin/etcd"]
           args:
-            - |
-              exec etcd \
-                --name="${POD_NAME}" \
-                --data-dir=/var/lib/etcd \
-                --listen-client-urls=http://0.0.0.0:2379 \
-                --advertise-client-urls="http://${POD_NAME}.renice-scheduler-etcd-peer:2379" \
-                --listen-peer-urls=http://0.0.0.0:2380 \
-                --initial-advertise-peer-urls="http://${POD_NAME}.renice-scheduler-etcd-peer:2380" \
-                --initial-cluster="renice-scheduler-etcd-0=http://renice-scheduler-etcd-0.renice-scheduler-etcd-peer:2380,renice-scheduler-etcd-1=http://renice-scheduler-etcd-1.renice-scheduler-etcd-peer:2380,renice-scheduler-etcd-2=http://renice-scheduler-etcd-2.renice-scheduler-etcd-peer:2380" \
-                --initial-cluster-state=new \
-                --initial-cluster-token=renice-scheduler-etcd-cluster
+            - --name=$(POD_NAME)
+            - --data-dir=/var/lib/etcd
+            - --listen-client-urls=http://0.0.0.0:2379
+            - --advertise-client-urls=http://$(POD_NAME).renice-scheduler-etcd-peer:2379
+            - --listen-peer-urls=http://0.0.0.0:2380
+            - --initial-advertise-peer-urls=http://$(POD_NAME).renice-scheduler-etcd-peer:2380
+            - --initial-cluster=renice-scheduler-etcd-0=http://renice-scheduler-etcd-0.renice-scheduler-etcd-peer:2380,renice-scheduler-etcd-1=http://renice-scheduler-etcd-1.renice-scheduler-etcd-peer:2380,renice-scheduler-etcd-2=http://renice-scheduler-etcd-2.renice-scheduler-etcd-peer:2380
+            - --initial-cluster-state=new
+            - --initial-cluster-token=renice-scheduler-etcd-cluster
           env:
             - name: POD_NAME
               valueFrom:
@@ -89,18 +87,22 @@ spec:
           startupProbe:
             exec:
               command:
-                - /bin/sh
-                - -ec
-                - ETCDCTL_API=3 etcdctl --endpoints=http://127.0.0.1:2379 --command-timeout=2s endpoint health
+                - /usr/local/bin/etcdctl
+                - --endpoints=http://127.0.0.1:2379
+                - --command-timeout=2s
+                - endpoint
+                - health
             periodSeconds: 2
             timeoutSeconds: 3
             failureThreshold: 30
           readinessProbe:
             exec:
               command:
-                - /bin/sh
-                - -ec
-                - ETCDCTL_API=3 etcdctl --endpoints=http://127.0.0.1:2379 --command-timeout=2s endpoint health
+                - /usr/local/bin/etcdctl
+                - --endpoints=http://127.0.0.1:2379
+                - --command-timeout=2s
+                - endpoint
+                - health
             periodSeconds: 5
             timeoutSeconds: 3
             failureThreshold: 3
