@@ -71,7 +71,8 @@ event 的 `actor_id`。因此选举记录和数据库事件可以使用同一个
 ## 3. 前置条件
 
 - Kubernetes 中至少运行两个 Ready Scheduler 和一个 Ready Worker。
-- etcd Pod 中包含 `etcdctl`；当前默认 Pod 名为 `renice-scheduler-etcd-0`。
+- 任一 Ready etcd Pod 中包含 `etcdctl`；脚本会自动发现一个可用 Pod，也可以通过
+  `ETCD_POD` 显式指定。
 - 本机能够使用 `kubectl`，并已安装 Bash、`curl`、`jq` 和 GNU `date`。
 - 当前 Kubernetes 身份可以读取和删除 `renice-scheduler` namespace 中的 Pod。
 - 已配置 `ADMIN_API_KEY`。
@@ -81,8 +82,9 @@ event 的 `actor_id`。因此选举记录和数据库事件可以使用同一个
 Worker 的 HTTP executor 会拒绝 localhost、内网地址和云元数据地址。不要为实验关闭
 SSRF 防护。第三方 delay 服务只适合临时 smoke test，不应作为稳定的性能或简历证据。
 
-当前基础部署只有一个 etcd Pod。本实验验证的是 Scheduler 应用副本之间的 Leader
-切换，不是 etcd 成员故障容忍；etcd 自身 HA 需要另行部署多成员集群并做成员故障实验。
+当前基础部署已经使用三成员 etcd，但本实验只验证 Scheduler 应用副本之间的 Leader
+切换，不把 etcd member 故障容忍混在同一轮实验中。etcd 自身 HA 由独立的
+[`etcd-member-failover`](etcd-member-failover.md) 实验验证。
 
 ## 4. 运行实验
 
@@ -256,7 +258,7 @@ Pod。脚本随后增加 `MSYS_NO_PATHCONV=1`，并让空候选直接返回错�
 
 1. 多节点 Kubernetes 中的物理节点宕机恢复；当前实验只有一个 Docker Desktop 节点。
 2. 网络分区下旧 Leader 和新 Leader 是否存在短暂重叠，以及外部副作用是否重复。
-3. etcd 成员故障容忍；当前 etcd 仍是单 Pod。
+3. etcd 成员故障容忍；这次历史实测发生在三成员升级前，当时 etcd 仍是单 Pod。
 4. 稳定性能分布；本次只运行一轮，且使用第三方 HTTP delay 服务，不能据此声明
    P50/P95/P99 或生产 SLA。
 
