@@ -165,12 +165,20 @@ Raft Leader 后，脚本在 `35640 ms` 观测到新 Leader，在 `71153 ms` 观�
 
 仓库提供 PostgreSQL Primary 故障注入脚本：它会在故障前完成一条真实 HTTP
 execution，定位并强制删除 `<cluster>-rw` 当前指向的 Primary Pod，等待 CloudNativePG
-切换写入口，并在不重启 Scheduler/Worker 的前提下验证旧 execution 可读、新
-execution 可写，最后确认集群恢复 `3/3 healthy` 和同步复制。
+切换写入口，并在 Scheduler/Worker 业务容器身份不变的前提下验证旧 execution 可读、
+新 execution 可写，最后确认集群恢复 `3/3 healthy` 和同步复制。
 
 该脚本具有破坏性，只能在开发或专用实验集群运行。运行方式、确认开关、证据文件、
 pgxpool 恢复原理和单节点实验边界见
 [`docs/postgres-primary-failover.md`](docs/postgres-primary-failover.md)。
+
+2026-08-01 在 Docker Desktop 单节点 Kubernetes 开发集群完成实测：强制删除
+`renice-scheduler-postgres-1` 后，CloudNativePG 将 Primary 切换到
+`renice-scheduler-postgres-2`。脚本分别在 `20391 ms`、`22065 ms` 和 `33043 ms`
+观测到新 Primary 与 `-rw` endpoint 一致、控制 API readiness 恢复以及集群回到
+`3/3 healthy`；十项断言全部通过，包括故障前数据仍可读、故障后新 execution 成功、
+同步复制恢复，以及 Scheduler/Worker 业务容器进程身份不变。这些值是单次轮询观测
+上界，不代表纯 PostgreSQL promotion 耗时或生产 SLA。
 
 如需使用 Argo CD 部署，则需要先创建 namespace 并下载 ArgoCD
 ```bash
