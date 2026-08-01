@@ -21,10 +21,9 @@ kubectl rollout status deployment/cnpg-controller-manager -n cnpg-system --timeo
 # 2. 创建业务 Namespace 和 PostgreSQL Cluster
 kubectl apply -f deploy/base/namespace.yaml
 kubectl apply -f deploy/base/configmap.yaml
-# 控制 API Key 不提交到 Git。请替换下面的示例值。
-kubectl create secret generic renice-scheduler-admin \
-  -n renice-scheduler \
-  --from-literal=ADMIN_API_KEY='replace-with-a-random-secret'
+# deploy/base/secret.yaml 不提交到 Git。
+# 首次部署时从 secret.example.yaml 复制一份，并把两个 change_me 替换为随机值。
+kubectl apply -f deploy/base/secret.yaml
 kubectl apply -f deploy/base/postgres.yaml
 kubectl wait --for=condition=Ready cluster/renice-scheduler-postgres -n renice-scheduler --timeout=300s
 
@@ -38,10 +37,38 @@ kubectl logs -n renice-scheduler job/renice-scheduler-migrate
 kubectl apply -k deploy/overlays/dev
 kubectl rollout status deployment/renice-scheduler-scheduler -n renice-scheduler
 kubectl rollout status deployment/renice-scheduler-worker -n renice-scheduler
+kubectl rollout status deployment/renice-scheduler-prometheus -n renice-scheduler
+kubectl rollout status deployment/renice-scheduler-grafana -n renice-scheduler
 ```
 
 `deploy/base/secret.example.yaml` 只说明 Secret 的字段结构，不在
 `kustomization.yaml` 中自动部署，也不应写入真实密钥。
+
+## Prometheus 与 Grafana
+
+`deploy/overlays/dev` 已包含完整的可观测性部署。Prometheus 会在
+`renice-scheduler` Namespace 内自动发现并抓取 Scheduler、Worker Pod 的
+`/metrics`；Grafana 的 Prometheus datasource 和 `Renice Scheduler Overview`
+dashboard 均通过 provisioning 自动创建，不需要进入 UI 手工配置。
+
+开发环境访问 Grafana：
+
+```bash
+kubectl port-forward -n renice-scheduler \
+  service/renice-scheduler-grafana 3000:3000
+```
+
+随后访问 `http://127.0.0.1:3000`。开发配置启用了匿名 Viewer，并关闭 dashboard
+编辑；不要直接把这个 Grafana Service 暴露到公网。需要检查 Prometheus targets 时：
+
+```bash
+kubectl port-forward -n renice-scheduler \
+  service/renice-scheduler-prometheus 9090:9090
+```
+
+访问 `http://127.0.0.1:9090/targets`，应看到 Scheduler 和 Worker targets 为 `UP`。
+Prometheus 使用 PVC 保存 7 天数据；Grafana 的 datasource 和 dashboard 来自 Git 中的
+ConfigMap，因此删除并重建 Grafana Pod 后会自动恢复。
 
 ## 最小控制 API
 

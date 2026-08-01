@@ -12,13 +12,20 @@ spec:
     metadata:
       labels:
         app: renice-scheduler-worker
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: "/metrics"
     spec:
       containers:
         - name: worker
           image: renice-scheduler-server:dev-0.0.3
           command: ["./worker"]
           ports:
-            - containerPort: 9000
+            - name: grpc
+              containerPort: 9000
+            - name: metrics
+              containerPort: 9090
           envFrom:
             - configMapRef:
                 name: renice-scheduler-config
@@ -31,3 +38,17 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: metrics
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 2

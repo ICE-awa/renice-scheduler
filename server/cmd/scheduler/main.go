@@ -15,6 +15,7 @@ import (
 	"github.com/ICE-awa/renice-scheduler/shared/config"
 	"github.com/ICE-awa/renice-scheduler/shared/database"
 	"github.com/ICE-awa/renice-scheduler/shared/logger"
+	sharedmetrics "github.com/ICE-awa/renice-scheduler/shared/metrics"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -45,11 +46,13 @@ func run() error {
 	defer db.Close()
 
 	taskRepo := task.NewTaskRepository(db)
+	schedulerMetrics := sharedmetrics.NewSchedulerMetrics()
 
-	s, err := scheduler.NewScheduler(
+	s, err := scheduler.NewSchedulerWithMetrics(
 		cfg.Pod.Name,
 		[]string{cfg.Etcd.Endpoint},
 		taskRepo,
+		schedulerMetrics,
 	)
 	if err != nil {
 		return err
@@ -81,6 +84,16 @@ func run() error {
 	group.Go(func() error {
 		if err := apiServer.Run(groupCtx); err != nil {
 			return fmt.Errorf("control API stopped: %w", err)
+		}
+		return nil
+	})
+	group.Go(func() error {
+		if err := sharedmetrics.RunHTTPServer(
+			groupCtx,
+			cfg.Metrics.Addr,
+			schedulerMetrics.Registry(),
+		); err != nil {
+			return fmt.Errorf("metrics server stopped: %w", err)
 		}
 		return nil
 	})

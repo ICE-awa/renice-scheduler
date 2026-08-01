@@ -22,6 +22,21 @@ jobs:
       - run: go test -race ./...
       - run: go build ./cmd/scheduler
       - run: go build ./cmd/worker
+  deployment-manifests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Render development manifests
+        run: kubectl kustomize deploy/overlays/dev > /dev/null
+      - name: Validate Prometheus configuration
+        run: >-
+          docker run --rm
+          --entrypoint promtool
+          -v "$PWD/deploy/observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro"
+          prom/prometheus:v3.5.0
+          check config /etc/prometheus/prometheus.yml
+      - name: Validate Grafana dashboard JSON
+        run: jq -e . deploy/observability/grafana/renice-scheduler-overview.json > /dev/null
   web:
     runs-on: ubuntu-latest
     defaults:

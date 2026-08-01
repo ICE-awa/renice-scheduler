@@ -11,6 +11,7 @@ import (
 
 	workerv1 "github.com/ICE-awa/renice-scheduler/gen/worker/v1"
 	"github.com/ICE-awa/renice-scheduler/internal/task"
+	sharedmetrics "github.com/ICE-awa/renice-scheduler/shared/metrics"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/client/v3/concurrency"
@@ -87,12 +88,22 @@ type Scheduler struct {
 	assignmentAckTimeout time.Duration
 	recoveryInterval     time.Duration
 	scheduleInterval     time.Duration
+	metrics              *sharedmetrics.SchedulerMetrics
 }
 
 func NewScheduler(
 	id string,
 	endpoints []string,
 	taskRepo task.ExecutionRepository,
+) (*Scheduler, error) {
+	return NewSchedulerWithMetrics(id, endpoints, taskRepo, nil)
+}
+
+func NewSchedulerWithMetrics(
+	id string,
+	endpoints []string,
+	taskRepo task.ExecutionRepository,
+	schedulerMetrics *sharedmetrics.SchedulerMetrics,
 ) (*Scheduler, error) {
 	var err error
 	id, err = normalizeSchedulerID(id)
@@ -117,6 +128,7 @@ func NewScheduler(
 		assignmentAckTimeout: defaultAssignmentAckTimeout,
 		recoveryInterval:     defaultRecoveryInterval,
 		scheduleInterval:     defaultScheduleInterval,
+		metrics:              schedulerMetrics,
 	}, nil
 }
 
@@ -125,6 +137,10 @@ func (s *Scheduler) Close() {
 	defer s.mu.Unlock()
 	for _, wc := range s.workers {
 		wc.close()
+	}
+	if s.metrics != nil {
+		s.metrics.SetRegisteredWorkers(0)
+		s.metrics.SetLeader(false)
 	}
 	_ = s.client.Close()
 }
@@ -200,6 +216,10 @@ func (s *Scheduler) runLeader(
 	ctx context.Context,
 	session *concurrency.Session,
 ) error {
+	if s.metrics != nil {
+		s.metrics.SetLeader(true)
+	}
+
 	leaderCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -230,6 +250,9 @@ func (s *Scheduler) runLeader(
 	}()
 
 	defer func() {
+		if s.metrics != nil {
+			s.metrics.SetLeader(false)
+		}
 		cancel()
 		<-watchDone
 		<-recoveryDone
@@ -374,10 +397,29 @@ func (s *Scheduler) recoverExpiredAttempts(ctx context.Context) error {
 			return nil
 		}
 		if err != nil {
+			if s.metrics != nil && ctx.Err() == nil {
+				s.metrics.RecordRecovery(
+					sharedmetrics.RecoveryReasonUnknown,
+					sharedmetrics.RecoveryOutcomeError,
+				)
+			}
 			return err
 		}
 		if result == nil {
+			if s.metrics != nil {
+				s.metrics.RecordRecovery(
+					sharedmetrics.RecoveryReasonUnknown,
+					sharedmetrics.RecoveryOutcomeError,
+				)
+			}
 			return errors.New("repository returned nil recovery result")
+		}
+
+		if s.metrics != nil {
+			s.metrics.RecordRecovery(
+				recoveryReason(result),
+				recoveryOutcome(result),
+			)
 		}
 
 		workerRetired := s.retireRecoveredWorker(result)
@@ -393,6 +435,24 @@ func (s *Scheduler) recoverExpiredAttempts(ctx context.Context) error {
 			slog.Any("next_dispatch_at", result.NextDispatchAt),
 		)
 	}
+}
+
+func recoveryReason(result *task.RecoveryResult) string {
+	switch result.PreviousAttemptStatus {
+	case task.AttemptStatusScheduled:
+		return sharedmetrics.RecoveryReasonAckTimeout
+	case task.AttemptStatusRunning:
+		return sharedmetrics.RecoveryReasonExecutionTimeout
+	default:
+		return sharedmetrics.RecoveryReasonUnknown
+	}
+}
+
+func recoveryOutcome(result *task.RecoveryResult) string {
+	if result.NextDispatchAt != nil {
+		return sharedmetrics.RecoveryOutcomeRetryScheduled
+	}
+	return sharedmetrics.RecoveryOutcomeTerminal
 }
 
 func (s *Scheduler) retireRecoveredWorker(result *task.RecoveryResult) bool {
@@ -488,7 +548,7 @@ func (s *Scheduler) DispatchNextExecution(ctx context.Context) error {
 		DeadlineAt:   timestamppb.New(deadlineAt),
 	}
 
-	return s.dispatchReserved(
+	err = s.dispatchReserved(
 		ctx,
 		worker,
 		assignment,
@@ -510,6 +570,27 @@ func (s *Scheduler) DispatchNextExecution(ctx context.Context) error {
 			)
 		},
 	)
+	if s.metrics != nil {
+		s.metrics.RecordDispatch(dispatchOutcome(err))
+	}
+	return err
+}
+
+func dispatchOutcome(err error) string {
+	switch {
+	case err == nil:
+		return sharedmetrics.DispatchOutcomeAccepted
+	case errors.Is(err, ErrAssignmentRejected):
+		return sharedmetrics.DispatchOutcomeRejected
+	case errors.Is(err, ErrAssignmentAckTimeout):
+		return sharedmetrics.DispatchOutcomeAckTimeout
+	case errors.Is(err, ErrWorkerDisconnected):
+		return sharedmetrics.DispatchOutcomeWorkerDisconnected
+	case errors.Is(err, context.Canceled):
+		return sharedmetrics.DispatchOutcomeCanceled
+	default:
+		return sharedmetrics.DispatchOutcomeError
+	}
 }
 
 func (s *Scheduler) clearWorkers() {
@@ -520,6 +601,7 @@ func (s *Scheduler) clearWorkers() {
 		worker.close()
 		delete(s.workers, key)
 	}
+	s.updateRegisteredWorkersMetricLocked()
 }
 
 func (s *Scheduler) Dispatch(
@@ -1082,6 +1164,7 @@ func (s *Scheduler) removeWorkerFromSnapshot(snapshot map[string]struct{}) {
 		worker.close()
 		delete(s.workers, key)
 	}
+	s.updateRegisteredWorkersMetricLocked()
 }
 
 func (s *Scheduler) closeAndDeleteWorkerLocked(
@@ -1092,6 +1175,13 @@ func (s *Scheduler) closeAndDeleteWorkerLocked(
 		worker.close()
 	}
 	delete(s.workers, key)
+	s.updateRegisteredWorkersMetricLocked()
+}
+
+func (s *Scheduler) updateRegisteredWorkersMetricLocked() {
+	if s.metrics != nil {
+		s.metrics.SetRegisteredWorkers(len(s.workers))
+	}
 }
 
 func (s *Scheduler) addWorker(ctx context.Context, key string, addr string) {
@@ -1141,6 +1231,7 @@ func (s *Scheduler) addWorker(ctx context.Context, key string, addr string) {
 	}
 
 	s.workers[key] = wc
+	s.updateRegisteredWorkersMetricLocked()
 	go s.handleWorkerStream(key, wc, stream)
 }
 
@@ -1319,6 +1410,7 @@ func (s *Scheduler) removeWorker(key string, expected *workerConn) {
 	if wc, exists := s.workers[key]; exists && wc == expected {
 		wc.close()
 		delete(s.workers, key)
+		s.updateRegisteredWorkersMetricLocked()
 		slog.Info("worker disconnected",
 			slog.String("key", key),
 		)
@@ -1332,6 +1424,7 @@ func (s *Scheduler) removeWorkerByKey(key string) {
 	if wc, exists := s.workers[key]; exists {
 		wc.close()
 		delete(s.workers, key)
+		s.updateRegisteredWorkersMetricLocked()
 		slog.Info("worker disconnected",
 			slog.String("key", key),
 		)
