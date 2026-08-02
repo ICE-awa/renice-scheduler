@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 	"time"
 
 	workerv1 "github.com/ICE-awa/renice-scheduler/gen/worker/v1"
+	sharedmetrics "github.com/ICE-awa/renice-scheduler/shared/metrics"
 )
 
 const (
@@ -26,6 +28,11 @@ type Server struct {
 	workerv1.UnimplementedWorkerServiceServer
 	id       string
 	executor Executor
+	metrics  *sharedmetrics.WorkerMetrics
+
+	stateMu             sync.RWMutex
+	registered          bool
+	activeSchedulerConn int
 }
 
 type recvEvent struct {
@@ -46,13 +53,25 @@ func NewServer(id string) *Server {
 }
 
 func NewServerWithExecutor(id string, executor Executor) *Server {
+	return NewServerWithExecutorAndMetrics(id, executor, nil)
+}
+
+func NewServerWithExecutorAndMetrics(
+	id string,
+	executor Executor,
+	workerMetrics *sharedmetrics.WorkerMetrics,
+) *Server {
 	return &Server{
 		id:       id,
 		executor: executor,
+		metrics:  workerMetrics,
 	}
 }
 
 func (s *Server) Connect(stream workerv1.WorkerService_ConnectServer) error {
+	s.schedulerConnected()
+	defer s.schedulerDisconnected()
+
 	ctx, cancel := context.WithCancel(stream.Context())
 	defer cancel()
 
@@ -159,6 +178,42 @@ func (s *Server) Connect(stream workerv1.WorkerService_ConnectServer) error {
 	}
 }
 
+func (s *Server) schedulerConnected() {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+
+	s.activeSchedulerConn++
+	if s.metrics != nil {
+		s.metrics.SetSchedulerConnected(true)
+	}
+}
+
+func (s *Server) schedulerDisconnected() {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+
+	if s.activeSchedulerConn > 0 {
+		s.activeSchedulerConn--
+	}
+	if s.metrics != nil {
+		s.metrics.SetSchedulerConnected(s.activeSchedulerConn > 0)
+	}
+}
+
+func (s *Server) SetRegistered(registered bool) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+
+	s.registered = registered
+}
+
+func (s *Server) Ready() bool {
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+
+	return s.registered && s.activeSchedulerConn > 0
+}
+
 func receiveSchedulerMessages(
 	ctx context.Context,
 	stream workerv1.WorkerService_ConnectServer,
@@ -232,14 +287,24 @@ func (s *Server) newHeartbeat(current *workerv1.TaskAssignment) *workerv1.Worker
 func (s *Server) executeAssignment(
 	ctx context.Context,
 	assignment *workerv1.TaskAssignment,
-) *workerv1.TaskResult {
+) (result *workerv1.TaskResult) {
+	startedAt := time.Now()
+	defer func() {
+		if s.metrics != nil {
+			s.metrics.ObserveTask(
+				workerTaskOutcome(result),
+				time.Since(startedAt),
+			)
+		}
+	}()
+
 	executionCtx, cancel := context.WithDeadline(
 		ctx,
 		assignment.DeadlineAt.AsTime(),
 	)
 	defer cancel()
 
-	result := s.executor.Execute(executionCtx, assignment)
+	result = s.executor.Execute(executionCtx, assignment)
 
 	if result == nil {
 		result = &workerv1.TaskResult{
@@ -296,6 +361,23 @@ func (s *Server) executeAssignment(
 	}
 
 	return result
+}
+
+func workerTaskOutcome(result *workerv1.TaskResult) string {
+	if result == nil {
+		return sharedmetrics.WorkerTaskOutcomeFailed
+	}
+
+	switch result.Status {
+	case workerv1.TaskResultStatus_TASK_RESULT_STATUS_COMPLETED:
+		return sharedmetrics.WorkerTaskOutcomeCompleted
+	case workerv1.TaskResultStatus_TASK_RESULT_STATUS_TIMEOUT:
+		return sharedmetrics.WorkerTaskOutcomeTimeout
+	case workerv1.TaskResultStatus_TASK_RESULT_STATUS_CANCELLED:
+		return sharedmetrics.WorkerTaskOutcomeCancelled
+	default:
+		return sharedmetrics.WorkerTaskOutcomeFailed
+	}
 }
 
 func validateAssignment(

@@ -14,6 +14,7 @@ import (
 	"github.com/ICE-awa/renice-scheduler/internal/worker"
 	"github.com/ICE-awa/renice-scheduler/shared/config"
 	"github.com/ICE-awa/renice-scheduler/shared/logger"
+	sharedmetrics "github.com/ICE-awa/renice-scheduler/shared/metrics"
 	"google.golang.org/grpc"
 )
 
@@ -38,9 +39,15 @@ func main() {
 
 	s := grpc.NewServer()
 	executor := worker.NewHTTPExecutor()
+	workerMetrics := sharedmetrics.NewWorkerMetrics()
+	workerServer := worker.NewServerWithExecutorAndMetrics(
+		cfg.Pod.Name,
+		executor,
+		workerMetrics,
+	)
 	workerv1.RegisterWorkerServiceServer(
 		s,
-		worker.NewServerWithExecutor(cfg.Pod.Name, executor),
+		workerServer,
 	)
 
 	registry, err := worker.NewRegistry([]string{cfg.Etcd.Endpoint})
@@ -70,6 +77,17 @@ func main() {
 			ctx,
 			cfg.Pod.Name,
 			cfg.Pod.IP+":9000",
+			workerServer.SetRegistered,
+		)
+	}()
+
+	metricsErr := make(chan error, 1)
+	go func() {
+		metricsErr <- sharedmetrics.RunHTTPServerWithReadiness(
+			ctx,
+			cfg.Metrics.Addr,
+			workerMetrics.Registry(),
+			workerServer.Ready,
 		)
 	}()
 
@@ -87,9 +105,17 @@ func main() {
 			)
 		}
 
+	case err := <-metricsErr:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			slog.Error("metrics server stopped",
+				slog.String("error", err.Error()),
+			)
+		}
+
 	case <-ctx.Done():
 		slog.Info("shutdown signal received")
 	}
+	stop()
 
 	stopped := make(chan struct{})
 	go func() {

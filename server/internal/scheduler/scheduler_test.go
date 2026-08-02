@@ -13,6 +13,32 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+const testSchedulerID = "scheduler-test"
+
+func TestNewSchedulerRequiresID(t *testing.T) {
+	t.Parallel()
+
+	for _, id := range []string{"", " \t\n "} {
+		_, err := NewScheduler(id, []string{"http://127.0.0.1:2379"}, nil)
+		if !errors.Is(err, ErrSchedulerIDRequired) {
+			t.Fatalf("NewScheduler(%q) error = %v, want ErrSchedulerIDRequired", id, err)
+		}
+	}
+}
+
+func TestNormalizeSchedulerIDTrimsWhitespace(t *testing.T) {
+	t.Parallel()
+
+	id, err := normalizeSchedulerID("  " + testSchedulerID + "  ")
+	if err != nil {
+		t.Fatalf("normalizeSchedulerID() error = %v", err)
+	}
+
+	if id != testSchedulerID {
+		t.Fatalf("normalized Scheduler id = %q, want %q", id, testSchedulerID)
+	}
+}
+
 // fakeWorkerStream 只实现 Scheduler 实际使用的 Send 和 Recv。
 // 不需要启动真实 gRPC Server，就可以测试 Dispatch 和 ACK 协作。
 type fakeWorkerStream struct {
@@ -56,33 +82,39 @@ func (f *fakeWorkerStream) Recv() (
 type fakeExecutionRepository struct {
 	mu sync.Mutex
 
-	scheduled   *task.ScheduledExecution
-	scheduleErr error
-	markErr     error
-	finalizeErr error
-	recoverErr  error
+	scheduled         *task.ScheduledExecution
+	scheduleErr       error
+	markErr           error
+	finalizeErr       error
+	recoverErr        error
+	materializeErr    error
+	materializeErrors []error
 
-	finalizeResult    *task.FinalizeExecutionAttemptResult
-	returnNilFinalize bool
-	recoverResults    []*task.RecoveryResult
+	finalizeResult     *task.FinalizeExecutionAttemptResult
+	returnNilFinalize  bool
+	recoverResults     []*task.RecoveryResult
+	materializeResults []*task.MaterializedExecution
 
-	scheduleInputs []task.ScheduleNextExecutionInput
-	markInputs     []task.MarkExecutionRunningInput
-	finalizeInputs []task.FinalizeExecutionAttemptInput
-	recoverInputs  []task.RecoverExpiredAttemptInput
+	scheduleInputs    []task.ScheduleNextExecutionInput
+	markInputs        []task.MarkExecutionRunningInput
+	finalizeInputs    []task.FinalizeExecutionAttemptInput
+	recoverInputs     []task.RecoverExpiredAttemptInput
+	materializeInputs []task.MaterializeNextDueScheduleInput
 
-	markStarted     chan struct{}
-	markGate        <-chan struct{}
-	finalizeStarted chan struct{}
-	finalizeGate    <-chan struct{}
-	recoverStarted  chan struct{}
+	markStarted        chan struct{}
+	markGate           <-chan struct{}
+	finalizeStarted    chan struct{}
+	finalizeGate       <-chan struct{}
+	recoverStarted     chan struct{}
+	materializeStarted chan struct{}
 }
 
 type fakeRepositorySnapshot struct {
-	scheduleInputs []task.ScheduleNextExecutionInput
-	markInputs     []task.MarkExecutionRunningInput
-	finalizeInputs []task.FinalizeExecutionAttemptInput
-	recoverInputs  []task.RecoverExpiredAttemptInput
+	scheduleInputs    []task.ScheduleNextExecutionInput
+	markInputs        []task.MarkExecutionRunningInput
+	finalizeInputs    []task.FinalizeExecutionAttemptInput
+	recoverInputs     []task.RecoverExpiredAttemptInput
+	materializeInputs []task.MaterializeNextDueScheduleInput
 }
 
 func (r *fakeExecutionRepository) CreateManualExecution(
@@ -90,6 +122,38 @@ func (r *fakeExecutionRepository) CreateManualExecution(
 	_ task.CreateManualExecutionInput,
 ) (*task.ExecutionRecord, error) {
 	return nil, errors.New("unexpected CreateManualExecution call")
+}
+
+func (r *fakeExecutionRepository) MaterializeNextDueSchedule(
+	_ context.Context,
+	input task.MaterializeNextDueScheduleInput,
+) (*task.MaterializedExecution, error) {
+	r.mu.Lock()
+	r.materializeInputs = append(r.materializeInputs, input)
+	started := r.materializeStarted
+	if len(r.materializeErrors) > 0 {
+		err := r.materializeErrors[0]
+		r.materializeErrors = r.materializeErrors[1:]
+		r.mu.Unlock()
+		notifyTestChannel(started)
+		return nil, err
+	}
+
+	if len(r.materializeResults) > 0 {
+		result := *r.materializeResults[0]
+		r.materializeResults = r.materializeResults[1:]
+		r.mu.Unlock()
+		notifyTestChannel(started)
+		return &result, nil
+	}
+
+	err := r.materializeErr
+	r.mu.Unlock()
+	notifyTestChannel(started)
+	if err != nil {
+		return nil, err
+	}
+	return nil, task.ErrNoDueSchedule
 }
 
 func (r *fakeExecutionRepository) ScheduleNextExecution(
@@ -246,6 +310,10 @@ func (r *fakeExecutionRepository) snapshot() fakeRepositorySnapshot {
 			[]task.RecoverExpiredAttemptInput(nil),
 			r.recoverInputs...,
 		),
+		materializeInputs: append(
+			[]task.MaterializeNextDueScheduleInput(nil),
+			r.materializeInputs...,
+		),
 	}
 }
 
@@ -296,6 +364,7 @@ func newSchedulerTestHarnessWithRepository(
 	const workerKey = "/workers/worker-test"
 
 	s := &Scheduler{
+		id: testSchedulerID,
 		workers: map[string]*workerConn{
 			workerKey: worker,
 		},
@@ -1011,10 +1080,11 @@ func TestDispatchNextExecutionAcceptedAckMarksRunning(t *testing.T) {
 	if len(gotRepo.scheduleInputs) != 1 {
 		t.Fatalf("ScheduleNextExecution() calls = %d, want 1", len(gotRepo.scheduleInputs))
 	}
-	if gotRepo.scheduleInputs[0].ActorID != "scheduler" {
+	if gotRepo.scheduleInputs[0].ActorID != testSchedulerID {
 		t.Fatalf(
-			"schedule ActorID = %q, want scheduler",
+			"schedule ActorID = %q, want %q",
 			gotRepo.scheduleInputs[0].ActorID,
+			testSchedulerID,
 		)
 	}
 	if len(gotRepo.markInputs) != 1 {
@@ -1030,8 +1100,8 @@ func TestDispatchNextExecutionAcceptedAckMarksRunning(t *testing.T) {
 	if markInput.WorkerID != "worker-test" {
 		t.Fatalf("MarkExecutionRunning WorkerID = %q, want worker-test", markInput.WorkerID)
 	}
-	if markInput.ActorID != "scheduler" {
-		t.Fatalf("MarkExecutionRunning ActorID = %q, want scheduler", markInput.ActorID)
+	if markInput.ActorID != testSchedulerID {
+		t.Fatalf("MarkExecutionRunning ActorID = %q, want %q", markInput.ActorID, testSchedulerID)
 	}
 	if markInput.StartedAt.IsZero() {
 		t.Fatal("MarkExecutionRunning StartedAt is zero")

@@ -12,17 +12,62 @@ spec:
     metadata:
       labels:
         app: renice-scheduler-scheduler
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: "/metrics"
     spec:
       containers:
         - name: scheduler
-          image: renice-scheduler-server:dev-0.0.1
+          image: ghcr.io/ice-awa/renice-scheduler-server:v0.0.1
+          imagePullPolicy: IfNotPresent
           command: ["./scheduler"]
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: metrics
+              containerPort: 9090
           env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
                   name: renice-scheduler-postgres-app
                   key: uri
+            - name: ADMIN_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: renice-scheduler-admin
+                  key: ADMIN_API_KEY
           envFrom:
             - configMapRef:
                 name: renice-scheduler-config
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: renice-scheduler-api
+  namespace: renice-scheduler
+spec:
+  selector:
+    app: renice-scheduler-scheduler
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

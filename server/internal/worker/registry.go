@@ -13,9 +13,13 @@ type Registry struct {
 	client *clientv3.Client
 }
 
+const defaultEtcdDialTimeout = 5 * time.Second
+
 func NewRegistry(endpoints []string) (*Registry, error) {
 	client, err := clientv3.New(clientv3.Config{
-		Endpoints: endpoints,
+		Endpoints:        endpoints,
+		DialTimeout:      defaultEtcdDialTimeout,
+		RejectOldCluster: true,
 	})
 	if err != nil {
 		return nil, err
@@ -39,7 +43,16 @@ func (r *Registry) Run(
 	ctx context.Context,
 	id string,
 	addr string,
+	onRegistrationChange func(bool),
 ) error {
+	notifyRegistrationChange := func(registered bool) {
+		if onRegistrationChange != nil {
+			onRegistrationChange(registered)
+		}
+	}
+	notifyRegistrationChange(false)
+	defer notifyRegistrationChange(false)
+
 	for {
 		lost, err := r.Register(ctx, id, addr)
 		if err != nil {
@@ -62,11 +75,13 @@ func (r *Registry) Run(
 			slog.String("id", id),
 			slog.String("addr", addr),
 		)
+		notifyRegistrationChange(true)
 
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-lost:
+			notifyRegistrationChange(false)
 			slog.Warn("worker lease lost",
 				slog.String("id", id),
 			)

@@ -3,3 +3,9 @@ kind: Kustomization
 
 resources:
   - ../../base
+  - ../../observability
+
+images:
+  - name: ghcr.io/ice-awa/renice-scheduler-server
+    newName: renice-scheduler-server
+    newTag: dev-0.0.4

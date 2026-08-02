@@ -90,6 +90,57 @@ func TestTaskRepository_CreateManualExecution(t *testing.T) {
 		}
 	})
 
+	replayAfterTaskChangeCases := []struct {
+		name       string
+		updateTask string
+	}{
+		{
+			name:       "disabled",
+			updateTask: `UPDATE tasks SET enabled = false WHERE id = $1`,
+		},
+		{
+			name:       "archived",
+			updateTask: `UPDATE tasks SET enabled = false, archived_at = now() WHERE id = $1`,
+		},
+	}
+
+	for _, testCase := range replayAfterTaskChangeCases {
+		t.Run("replays execution after task is "+testCase.name, func(t *testing.T) {
+			taskID := insertTestTask(t, ctx, pool, true, false)
+			input := newManualExecutionInput(taskID, uuid.NewString())
+
+			first, err := repo.CreateManualExecution(ctx, input)
+			if err != nil {
+				t.Fatalf("first CreateManualExecution() error = %v", err)
+			}
+			if !first.Created {
+				t.Fatal("first execution Created = false, want true")
+			}
+
+			if _, err := pool.Exec(ctx, testCase.updateTask, taskID); err != nil {
+				t.Fatalf("update task: %v", err)
+			}
+
+			replayed, err := repo.CreateManualExecution(ctx, input)
+			if err != nil {
+				t.Fatalf("replayed CreateManualExecution() error = %v", err)
+			}
+			if replayed.ID != first.ID {
+				t.Fatalf("replayed execution ID = %q, want %q", replayed.ID, first.ID)
+			}
+			if replayed.Created {
+				t.Fatal("replayed execution Created = true, want false")
+			}
+
+			if got := queryCount(t, ctx, pool,
+				`SELECT count(*) FROM execution_events WHERE execution_id = $1`,
+				first.ID,
+			); got != 1 {
+				t.Fatalf("execution event count = %d, want 1", got)
+			}
+		})
+	}
+
 	t.Run("same idempotency key cannot belong to another task", func(t *testing.T) {
 		firstTaskID := insertTestTask(t, ctx, pool, true, false)
 		secondTaskID := insertTestTask(t, ctx, pool, true, false)

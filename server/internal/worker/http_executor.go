@@ -1,7 +1,6 @@
 package worker
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -11,28 +10,22 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
 	workerv1 "github.com/ICE-awa/renice-scheduler/gen/worker/v1"
+	"github.com/ICE-awa/renice-scheduler/internal/httptask"
 )
 
 const (
-	httpTaskType                = "http"
-	httpIdempotencyKeyHeader    = "Idempotency-Key"
-	maxHTTPTaskPayloadBytes     = 2 << 20
-	maxHTTPRequestBodyBytes     = 1 << 20
-	maxHTTPResponseBodyBytes    = 64 << 10
-	maxHTTPURLBytes             = 2048
-	maxHTTPHeaderCount          = 64
-	maxHTTPHeaderNameBytes      = 256
-	maxHTTPHeaderValueBytes     = 8 << 10
-	maxHTTPHeadersCombinedBytes = 32 << 10
+	httpTaskType             = httptask.Type
+	httpIdempotencyKeyHeader = httptask.IdempotencyKeyHeader
+	maxHTTPRequestBodyBytes  = httptask.MaxRequestBodyBytes
+	maxHTTPResponseBodyBytes = 64 << 10
 )
 
 var (
-	ErrInvalidHTTPTask       = errors.New("invalid HTTP task")
+	ErrInvalidHTTPTask       = httptask.ErrInvalidPayload
 	ErrUnsafeHTTPDestination = errors.New("unsafe HTTP destination")
 
 	// IsGlobalUnicast 会放行 benchmark、documentation、reserved 等特殊用途地址。
@@ -64,12 +57,7 @@ var (
 	}
 )
 
-type HTTPTaskPayload struct {
-	URL     string            `json:"url"`
-	Method  string            `json:"method,omitempty"`
-	Headers map[string]string `json:"headers,omitempty"`
-	Body    string            `json:"body,omitempty"`
-}
+type HTTPTaskPayload = httptask.Payload
 
 type HTTPTaskOutput struct {
 	StatusCode  int    `json:"status_code"`
@@ -241,197 +229,7 @@ func (e *HTTPExecutor) Execute(
 }
 
 func decodeHTTPTaskPayload(raw []byte) (HTTPTaskPayload, error) {
-	var payload HTTPTaskPayload
-
-	if len(raw) == 0 {
-		return payload, fmt.Errorf("%w: payload is required", ErrInvalidHTTPTask)
-	}
-	if len(raw) > maxHTTPTaskPayloadBytes {
-		return payload, fmt.Errorf(
-			"%w: payload exceeds %d bytes",
-			ErrInvalidHTTPTask,
-			maxHTTPTaskPayloadBytes,
-		)
-	}
-
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&payload); err != nil {
-		return payload, fmt.Errorf("%w: decode payload: %v", ErrInvalidHTTPTask, err)
-	}
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return payload, fmt.Errorf("%w: payload must contain one JSON object", ErrInvalidHTTPTask)
-	}
-
-	payload.URL = strings.TrimSpace(payload.URL)
-	if err := validateHTTPTaskURL(payload.URL); err != nil {
-		return payload, err
-	}
-
-	method, err := normalizeHTTPMethod(payload.Method)
-	if err != nil {
-		return payload, err
-	}
-	payload.Method = method
-
-	if len(payload.Body) > maxHTTPRequestBodyBytes {
-		return payload, fmt.Errorf(
-			"%w: request body exceeds %d bytes",
-			ErrInvalidHTTPTask,
-			maxHTTPRequestBodyBytes,
-		)
-	}
-	if err := validateHTTPHeaders(payload.Headers); err != nil {
-		return payload, err
-	}
-
-	return payload, nil
-}
-
-func validateHTTPTaskURL(raw string) error {
-	if raw == "" {
-		return fmt.Errorf("%w: URL is required", ErrInvalidHTTPTask)
-	}
-	if len(raw) > maxHTTPURLBytes {
-		return fmt.Errorf(
-			"%w: URL exceeds %d bytes",
-			ErrInvalidHTTPTask,
-			maxHTTPURLBytes,
-		)
-	}
-
-	parsed, err := url.Parse(raw)
-	if err != nil {
-		return fmt.Errorf("%w: malformed URL", ErrInvalidHTTPTask)
-	}
-	if !strings.EqualFold(parsed.Scheme, "http") &&
-		!strings.EqualFold(parsed.Scheme, "https") {
-		return fmt.Errorf("%w: URL scheme must be http or https", ErrInvalidHTTPTask)
-	}
-	if parsed.Host == "" || parsed.Hostname() == "" {
-		return fmt.Errorf("%w: URL host is required", ErrInvalidHTTPTask)
-	}
-	if parsed.User != nil {
-		return fmt.Errorf("%w: URL userinfo is not allowed", ErrInvalidHTTPTask)
-	}
-	if parsed.Fragment != "" {
-		return fmt.Errorf("%w: URL fragment is not allowed", ErrInvalidHTTPTask)
-	}
-	if port := parsed.Port(); port != "" {
-		portNumber, err := strconv.Atoi(port)
-		if err != nil || portNumber <= 0 || portNumber > 65535 {
-			return fmt.Errorf("%w: URL port is invalid", ErrInvalidHTTPTask)
-		}
-	}
-
-	return nil
-}
-
-func normalizeHTTPMethod(method string) (string, error) {
-	method = strings.ToUpper(strings.TrimSpace(method))
-	if method == "" {
-		return http.MethodGet, nil
-	}
-
-	switch method {
-	case http.MethodGet,
-		http.MethodHead,
-		http.MethodPost,
-		http.MethodPut,
-		http.MethodPatch,
-		http.MethodDelete,
-		http.MethodOptions:
-		return method, nil
-	default:
-		return "", fmt.Errorf(
-			"%w: unsupported HTTP method %q",
-			ErrInvalidHTTPTask,
-			method,
-		)
-	}
-}
-
-func validateHTTPHeaders(headers map[string]string) error {
-	if len(headers) > maxHTTPHeaderCount {
-		return fmt.Errorf(
-			"%w: header count exceeds %d",
-			ErrInvalidHTTPTask,
-			maxHTTPHeaderCount,
-		)
-	}
-
-	totalBytes := 0
-	for name, value := range headers {
-		if len(name) > maxHTTPHeaderNameBytes || !validHTTPHeaderName(name) {
-			return fmt.Errorf("%w: invalid HTTP header name %q", ErrInvalidHTTPTask, name)
-		}
-		if len(value) > maxHTTPHeaderValueBytes ||
-			!validHTTPHeaderValue(value) {
-			return fmt.Errorf("%w: invalid value for HTTP header %q", ErrInvalidHTTPTask, name)
-		}
-		if forbiddenHTTPHeader(name) {
-			return fmt.Errorf("%w: HTTP header %q is not allowed", ErrInvalidHTTPTask, name)
-		}
-
-		totalBytes += len(name) + len(value)
-		if totalBytes > maxHTTPHeadersCombinedBytes {
-			return fmt.Errorf(
-				"%w: combined HTTP headers exceed %d bytes",
-				ErrInvalidHTTPTask,
-				maxHTTPHeadersCombinedBytes,
-			)
-		}
-	}
-
-	return nil
-}
-
-func validHTTPHeaderName(name string) bool {
-	if name == "" {
-		return false
-	}
-
-	for i := 0; i < len(name); i++ {
-		character := name[i]
-		if character >= 'a' && character <= 'z' ||
-			character >= 'A' && character <= 'Z' ||
-			character >= '0' && character <= '9' ||
-			strings.ContainsRune("!#$%&'*+-.^_`|~", rune(character)) {
-			continue
-		}
-		return false
-	}
-
-	return true
-}
-
-func validHTTPHeaderValue(value string) bool {
-	for i := 0; i < len(value); i++ {
-		character := value[i]
-		if character == '\t' || character >= 0x20 && character != 0x7f {
-			continue
-		}
-		return false
-	}
-	return true
-}
-
-func forbiddenHTTPHeader(name string) bool {
-	switch strings.ToLower(name) {
-	case "host",
-		"connection",
-		"content-length",
-		"idempotency-key",
-		"keep-alive",
-		"proxy-connection",
-		"te",
-		"trailer",
-		"transfer-encoding",
-		"upgrade":
-		return true
-	default:
-		return false
-	}
+	return httptask.Decode(raw)
 }
 
 func classifyHTTPStatus(

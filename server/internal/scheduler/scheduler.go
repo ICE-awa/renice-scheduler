@@ -11,6 +11,7 @@ import (
 
 	workerv1 "github.com/ICE-awa/renice-scheduler/gen/worker/v1"
 	"github.com/ICE-awa/renice-scheduler/internal/task"
+	sharedmetrics "github.com/ICE-awa/renice-scheduler/shared/metrics"
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/client/v3/concurrency"
@@ -39,13 +40,17 @@ type workerConn struct {
 }
 
 const (
+	defaultEtcdDialTimeout      = 5 * time.Second
 	defaultAssignmentAckTimeout = 3 * time.Second
 	defaultResultPersistTimeout = 5 * time.Second
 	defaultRecoveryTimeout      = 5 * time.Second
 	defaultRecoveryInterval     = time.Second
+	defaultScheduleTimeout      = 5 * time.Second
+	defaultScheduleInterval     = time.Second
 )
 
 var (
+	ErrSchedulerIDRequired       = errors.New("scheduler id is required")
 	ErrLeaderSessionLost         = errors.New("leader session lost")
 	ErrAssignmentRejected        = errors.New("assignment rejected")
 	ErrAssignmentAckTimeout      = errors.New("assignment ack timeout")
@@ -55,6 +60,14 @@ var (
 	ErrNoIdleWorker              = errors.New("no idle workers")
 	ErrTaskRepositoryUnavailable = errors.New("task repository unavailable")
 )
+
+func normalizeSchedulerID(id string) (string, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return "", ErrSchedulerIDRequired
+	}
+	return id, nil
+}
 
 type workerStream interface {
 	Send(*workerv1.SchedulerMessage) error
@@ -67,28 +80,55 @@ type assignmentAckDelivery struct {
 }
 
 type Scheduler struct {
+	id                   string
 	client               *clientv3.Client
 	workers              map[string]*workerConn
 	mu                   sync.Mutex
 	taskRepo             task.ExecutionRepository
 	assignmentAckTimeout time.Duration
 	recoveryInterval     time.Duration
+	scheduleInterval     time.Duration
+	metrics              *sharedmetrics.SchedulerMetrics
 }
 
-func NewScheduler(endpoints []string, taskRepo task.ExecutionRepository) (*Scheduler, error) {
+func NewScheduler(
+	id string,
+	endpoints []string,
+	taskRepo task.ExecutionRepository,
+) (*Scheduler, error) {
+	return NewSchedulerWithMetrics(id, endpoints, taskRepo, nil)
+}
+
+func NewSchedulerWithMetrics(
+	id string,
+	endpoints []string,
+	taskRepo task.ExecutionRepository,
+	schedulerMetrics *sharedmetrics.SchedulerMetrics,
+) (*Scheduler, error) {
+	var err error
+	id, err = normalizeSchedulerID(id)
+	if err != nil {
+		return nil, err
+	}
+
 	client, err := clientv3.New(clientv3.Config{
-		Endpoints: endpoints,
+		Endpoints:        endpoints,
+		DialTimeout:      defaultEtcdDialTimeout,
+		RejectOldCluster: true,
 	})
 	if err != nil {
 		return nil, err
 	}
 
 	return &Scheduler{
+		id:                   id,
 		client:               client,
 		workers:              make(map[string]*workerConn),
 		taskRepo:             taskRepo,
 		assignmentAckTimeout: defaultAssignmentAckTimeout,
 		recoveryInterval:     defaultRecoveryInterval,
+		scheduleInterval:     defaultScheduleInterval,
+		metrics:              schedulerMetrics,
 	}, nil
 }
 
@@ -97,6 +137,10 @@ func (s *Scheduler) Close() {
 	defer s.mu.Unlock()
 	for _, wc := range s.workers {
 		wc.close()
+	}
+	if s.metrics != nil {
+		s.metrics.SetRegisteredWorkers(0)
+		s.metrics.SetLeader(false)
 	}
 	_ = s.client.Close()
 }
@@ -127,8 +171,10 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			"/election/scheduler",
 		)
 
-		slog.Info("waiting as follower")
-		if err := election.Campaign(ctx, "scheduler"); err != nil {
+		slog.Info("waiting as follower",
+			slog.String("scheduler_id", s.id),
+		)
+		if err := election.Campaign(ctx, s.id); err != nil {
 			session.Close()
 
 			if ctx.Err() != nil {
@@ -136,13 +182,17 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			}
 
 			if errors.Is(err, concurrency.ErrSessionExpired) {
-				slog.Warn("session expired, retrying")
+				slog.Warn("session expired, retrying",
+					slog.String("scheduler_id", s.id),
+				)
 				continue
 			}
 
 			return err
 		}
-		slog.Info("elected as leader")
+		slog.Info("elected as leader",
+			slog.String("scheduler_id", s.id),
+		)
 
 		err = s.runLeader(ctx, session)
 		session.Close()
@@ -152,7 +202,9 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		}
 
 		if errors.Is(err, ErrLeaderSessionLost) {
-			slog.Warn("leader session lost, campaigning again")
+			slog.Warn("leader session lost, campaigning again",
+				slog.String("scheduler_id", s.id),
+			)
 			continue
 		}
 
@@ -164,6 +216,10 @@ func (s *Scheduler) runLeader(
 	ctx context.Context,
 	session *concurrency.Session,
 ) error {
+	if s.metrics != nil {
+		s.metrics.SetLeader(true)
+	}
+
 	leaderCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -187,10 +243,20 @@ func (s *Scheduler) runLeader(
 		s.runRecoveryLoop(leaderCtx)
 	}()
 
+	scheduleDone := make(chan struct{})
+	go func() {
+		defer close(scheduleDone)
+		s.runScheduleLoop(leaderCtx)
+	}()
+
 	defer func() {
+		if s.metrics != nil {
+			s.metrics.SetLeader(false)
+		}
 		cancel()
 		<-watchDone
 		<-recoveryDone
+		<-scheduleDone
 		s.clearWorkers()
 	}()
 
@@ -211,6 +277,77 @@ func (s *Scheduler) runLeader(
 		case <-ticker.C:
 			s.dispatchAvailableExecutions(leaderCtx)
 		}
+	}
+}
+
+func (s *Scheduler) runScheduleLoop(ctx context.Context) {
+	if s.taskRepo == nil {
+		<-ctx.Done()
+		return
+	}
+
+	interval := s.scheduleInterval
+	if interval <= 0 {
+		interval = defaultScheduleInterval
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		if err := s.materializeDueSchedules(ctx); err != nil && ctx.Err() == nil {
+			slog.Error("failed to materialize due schedules",
+				slog.String("error", err.Error()),
+			)
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (s *Scheduler) materializeDueSchedules(ctx context.Context) error {
+	for {
+		queryCtx, cancel := context.WithTimeout(ctx, defaultScheduleTimeout)
+		result, err := s.taskRepo.MaterializeNextDueSchedule(
+			queryCtx,
+			task.MaterializeNextDueScheduleInput{
+				Now:     time.Now().UTC(),
+				ActorID: s.id,
+			},
+		)
+		cancel()
+
+		if errors.Is(err, task.ErrNoDueSchedule) {
+			return nil
+		}
+		if errors.Is(err, task.ErrTaskNotFound) ||
+			errors.Is(err, task.ErrTaskUnavailable) ||
+			errors.Is(err, task.ErrInvalidScheduleConfiguration) {
+			slog.Warn("due schedule closed without execution",
+				slog.String("error", err.Error()),
+			)
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if result == nil {
+			return errors.New("repository returned nil materialized execution")
+		}
+
+		slog.Info("scheduled execution materialized",
+			slog.String("schedule_id", result.ScheduleID),
+			slog.String("schedule_type", result.ScheduleType),
+			slog.String("execution_id", result.ExecutionID),
+			slog.String("task_id", result.TaskID),
+			slog.Time("scheduled_at", result.ScheduledAt),
+			slog.Any("next_run_at", result.NextRunAt),
+			slog.Bool("created", result.Created),
+		)
 	}
 }
 
@@ -251,7 +388,7 @@ func (s *Scheduler) recoverExpiredAttempts(ctx context.Context) error {
 			queryCtx,
 			task.RecoverExpiredAttemptInput{
 				Now:     time.Now().UTC(),
-				ActorID: "scheduler",
+				ActorID: s.id,
 			},
 		)
 		cancel()
@@ -260,10 +397,29 @@ func (s *Scheduler) recoverExpiredAttempts(ctx context.Context) error {
 			return nil
 		}
 		if err != nil {
+			if s.metrics != nil && ctx.Err() == nil {
+				s.metrics.RecordRecovery(
+					sharedmetrics.RecoveryReasonUnknown,
+					sharedmetrics.RecoveryOutcomeError,
+				)
+			}
 			return err
 		}
 		if result == nil {
+			if s.metrics != nil {
+				s.metrics.RecordRecovery(
+					sharedmetrics.RecoveryReasonUnknown,
+					sharedmetrics.RecoveryOutcomeError,
+				)
+			}
 			return errors.New("repository returned nil recovery result")
+		}
+
+		if s.metrics != nil {
+			s.metrics.RecordRecovery(
+				recoveryReason(result),
+				recoveryOutcome(result),
+			)
 		}
 
 		workerRetired := s.retireRecoveredWorker(result)
@@ -279,6 +435,24 @@ func (s *Scheduler) recoverExpiredAttempts(ctx context.Context) error {
 			slog.Any("next_dispatch_at", result.NextDispatchAt),
 		)
 	}
+}
+
+func recoveryReason(result *task.RecoveryResult) string {
+	switch result.PreviousAttemptStatus {
+	case task.AttemptStatusScheduled:
+		return sharedmetrics.RecoveryReasonAckTimeout
+	case task.AttemptStatusRunning:
+		return sharedmetrics.RecoveryReasonExecutionTimeout
+	default:
+		return sharedmetrics.RecoveryReasonUnknown
+	}
+}
+
+func recoveryOutcome(result *task.RecoveryResult) string {
+	if result.NextDispatchAt != nil {
+		return sharedmetrics.RecoveryOutcomeRetryScheduled
+	}
+	return sharedmetrics.RecoveryOutcomeTerminal
 }
 
 func (s *Scheduler) retireRecoveredWorker(result *task.RecoveryResult) bool {
@@ -352,7 +526,7 @@ func (s *Scheduler) DispatchNextExecution(ctx context.Context) error {
 		task.ScheduleNextExecutionInput{
 			Now:           now,
 			AckDeadlineAt: ackDeadlineAt,
-			ActorID:       "scheduler",
+			ActorID:       s.id,
 		},
 	)
 	if err != nil {
@@ -374,7 +548,7 @@ func (s *Scheduler) DispatchNextExecution(ctx context.Context) error {
 		DeadlineAt:   timestamppb.New(deadlineAt),
 	}
 
-	return s.dispatchReserved(
+	err = s.dispatchReserved(
 		ctx,
 		worker,
 		assignment,
@@ -391,11 +565,32 @@ func (s *Scheduler) DispatchNextExecution(ctx context.Context) error {
 					WorkerID:     worker.id,
 					StartedAt:    startedAt,
 					DeadlineAt:   deadlineAt,
-					ActorID:      "scheduler",
+					ActorID:      s.id,
 				},
 			)
 		},
 	)
+	if s.metrics != nil {
+		s.metrics.RecordDispatch(dispatchOutcome(err))
+	}
+	return err
+}
+
+func dispatchOutcome(err error) string {
+	switch {
+	case err == nil:
+		return sharedmetrics.DispatchOutcomeAccepted
+	case errors.Is(err, ErrAssignmentRejected):
+		return sharedmetrics.DispatchOutcomeRejected
+	case errors.Is(err, ErrAssignmentAckTimeout):
+		return sharedmetrics.DispatchOutcomeAckTimeout
+	case errors.Is(err, ErrWorkerDisconnected):
+		return sharedmetrics.DispatchOutcomeWorkerDisconnected
+	case errors.Is(err, context.Canceled):
+		return sharedmetrics.DispatchOutcomeCanceled
+	default:
+		return sharedmetrics.DispatchOutcomeError
+	}
 }
 
 func (s *Scheduler) clearWorkers() {
@@ -406,6 +601,7 @@ func (s *Scheduler) clearWorkers() {
 		worker.close()
 		delete(s.workers, key)
 	}
+	s.updateRegisteredWorkersMetricLocked()
 }
 
 func (s *Scheduler) Dispatch(
@@ -968,6 +1164,7 @@ func (s *Scheduler) removeWorkerFromSnapshot(snapshot map[string]struct{}) {
 		worker.close()
 		delete(s.workers, key)
 	}
+	s.updateRegisteredWorkersMetricLocked()
 }
 
 func (s *Scheduler) closeAndDeleteWorkerLocked(
@@ -978,6 +1175,13 @@ func (s *Scheduler) closeAndDeleteWorkerLocked(
 		worker.close()
 	}
 	delete(s.workers, key)
+	s.updateRegisteredWorkersMetricLocked()
+}
+
+func (s *Scheduler) updateRegisteredWorkersMetricLocked() {
+	if s.metrics != nil {
+		s.metrics.SetRegisteredWorkers(len(s.workers))
+	}
 }
 
 func (s *Scheduler) addWorker(ctx context.Context, key string, addr string) {
@@ -1027,6 +1231,7 @@ func (s *Scheduler) addWorker(ctx context.Context, key string, addr string) {
 	}
 
 	s.workers[key] = wc
+	s.updateRegisteredWorkersMetricLocked()
 	go s.handleWorkerStream(key, wc, stream)
 }
 
@@ -1205,6 +1410,7 @@ func (s *Scheduler) removeWorker(key string, expected *workerConn) {
 	if wc, exists := s.workers[key]; exists && wc == expected {
 		wc.close()
 		delete(s.workers, key)
+		s.updateRegisteredWorkersMetricLocked()
 		slog.Info("worker disconnected",
 			slog.String("key", key),
 		)
@@ -1218,6 +1424,7 @@ func (s *Scheduler) removeWorkerByKey(key string) {
 	if wc, exists := s.workers[key]; exists {
 		wc.close()
 		delete(s.workers, key)
+		s.updateRegisteredWorkersMetricLocked()
 		slog.Info("worker disconnected",
 			slog.String("key", key),
 		)

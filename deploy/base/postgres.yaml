@@ -3,6 +3,8 @@ kind: Cluster
 metadata:
   name: renice-scheduler-postgres
   namespace: renice-scheduler
+  annotations:
+    argocd.argoproj.io/sync-wave: "-10"
 spec:
   instances: 3
   imageName: ghcr.io/cloudnative-pg/postgresql:18.4-system-trixie

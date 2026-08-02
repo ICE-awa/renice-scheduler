@@ -3,6 +3,10 @@ kind: Job
 metadata:
   name: renice-scheduler-migrate
   namespace: renice-scheduler
+  annotations:
+    argocd.argoproj.io/hook: Sync
+    argocd.argoproj.io/sync-wave: "-5"
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation,HookSucceeded
 spec:
   backoffLimit: 5
   activeDeadlineSeconds: 300
@@ -15,7 +19,7 @@ spec:
       restartPolicy: Never
       containers:
         - name: migrate
-          image: renice-scheduler-server:dev-0.0.1
+          image: ghcr.io/ice-awa/renice-scheduler-server:v0.0.1
           imagePullPolicy: IfNotPresent
           command: ["./migrate"]
           envFrom:
