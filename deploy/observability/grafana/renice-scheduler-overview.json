@@ -73,7 +73,19 @@
       },
       "fieldConfig": {
         "defaults": {
+          "color": {"mode": "palette-classic"},
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 2,
+            "pointSize": 5,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"group": "A", "mode": "none"}
+          },
           "decimals": 0,
+          "min": 0,
           "mappings": [],
           "thresholds": {
             "mode": "absolute",
@@ -91,26 +103,25 @@
       "gridPos": {"h": 5, "w": 6, "x": 6, "y": 0},
       "id": 2,
       "options": {
-        "colorMode": "value",
-        "graphMode": "area",
-        "justifyMode": "auto",
-        "orientation": "auto",
-        "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false},
-        "textMode": "auto",
-        "wideLayout": true
+        "legend": {
+          "calcs": ["lastNotNull"],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {"hideZeros": false, "mode": "single", "sort": "none"}
       },
       "targets": [
         {
           "editorMode": "code",
           "expr": "max(renice_scheduler_registered_workers * on(namespace, pod) renice_scheduler_leader) or vector(0)",
-          "instant": true,
           "legendFormat": "workers",
-          "range": false,
+          "range": true,
           "refId": "A"
         }
       ],
       "title": "Registered workers",
-      "type": "stat"
+      "type": "timeseries"
     },
     {
       "datasource": {
@@ -287,7 +298,7 @@
       "gridPos": {"h": 8, "w": 12, "x": 12, "y": 5},
       "id": 6,
       "options": {
-        "legend": {"calcs": ["lastNotNull"], "displayMode": "table", "placement": "bottom", "showLegend": true},
+        "legend": {"calcs": [], "displayMode": "list", "placement": "bottom", "showLegend": true},
         "tooltip": {"hideZeros": false, "mode": "multi", "sort": "desc"}
       },
       "targets": [

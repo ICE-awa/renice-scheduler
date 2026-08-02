@@ -19,7 +19,7 @@ spec:
     spec:
       containers:
         - name: scheduler
-          image: renice-scheduler-server:dev-0.0.3
+          image: renice-scheduler-server:dev-0.0.4
           command: ["./scheduler"]
           ports:
             - name: http
