@@ -19,7 +19,8 @@ spec:
     spec:
       containers:
         - name: worker
-          image: renice-scheduler-server:dev-0.0.4
+          image: ghcr.io/ice-awa/renice-scheduler-server:v0.0.1
+          imagePullPolicy: IfNotPresent
           command: ["./worker"]
           ports:
             - name: grpc

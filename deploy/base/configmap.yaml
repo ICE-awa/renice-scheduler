@@ -3,6 +3,8 @@ kind: ConfigMap
 metadata:
   name: renice-scheduler-config
   namespace: renice-scheduler
+  annotations:
+    argocd.argoproj.io/sync-wave: "-20"
 data:
   SERVER_MODE: "dev"
   SERVER_HTTP_ADDR: ":8080"

@@ -19,7 +19,8 @@ spec:
     spec:
       containers:
         - name: scheduler
-          image: renice-scheduler-server:dev-0.0.4
+          image: ghcr.io/ice-awa/renice-scheduler-server:v0.0.1
+          imagePullPolicy: IfNotPresent
           command: ["./scheduler"]
           ports:
             - name: http

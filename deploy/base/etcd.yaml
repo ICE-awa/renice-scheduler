@@ -3,6 +3,8 @@ kind: Service
 metadata:
   name: renice-scheduler-etcd
   namespace: renice-scheduler
+  annotations:
+    argocd.argoproj.io/sync-wave: "-10"
 spec:
   selector:
     app: renice-scheduler-etcd
@@ -18,6 +20,8 @@ kind: Service
 metadata:
   name: renice-scheduler-etcd-peer
   namespace: renice-scheduler
+  annotations:
+    argocd.argoproj.io/sync-wave: "-10"
 spec:
   clusterIP: None
   publishNotReadyAddresses: true
@@ -36,6 +40,8 @@ kind: StatefulSet
 metadata:
   name: renice-scheduler-etcd
   namespace: renice-scheduler
+  annotations:
+    argocd.argoproj.io/sync-wave: "-10"
 spec:
   serviceName: renice-scheduler-etcd-peer
   replicas: 3

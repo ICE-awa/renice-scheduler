@@ -1,214 +1,228 @@
 # renice-scheduler
 
-此项目为个人简历练手项目，基于 etcd，go，nextjs，PostgreSQL，Redis 实现分布式的定时任务调度器。
+一个使用 Go 实现的分布式定时任务调度器。PostgreSQL 保存任务事实，etcd 负责
+Scheduler Leader 选举和 Worker 注册，Scheduler 通过 gRPC 双向流派发 HTTP 任务。
 
-## 部署步骤
+当前核心版本支持：
 
-此项目仅支持使用 Kubernetes 进行部署，需要有 CloudNativePG。可选择使用 Argo CD 作为 GitOps 部署方式
+- 一次性计划与标准五字段 Cron，支持 IANA 时区；
+- 多 Scheduler 竞选，只有 Leader 执行物化、恢复与派发；
+- Worker 心跳、ACK、执行超时、失败分类和结果回传；
+- at-least-once、幂等键、attempt、退避重试与 fencing token；
+- CloudNativePG 一主多副本、三成员 etcd 和可重复故障实验；
+- Prometheus 指标与开箱即用的 Grafana provisioning。
 
-当前基础部署使用三成员 etcd `v3.6.12`。若开发集群曾运行仓库旧版的单成员 etcd，
-或已经使用 `v3.4.13` 创建过三成员 PVC，不要直接 apply 新镜像：单成员 Raft 配置
-无法通过扩副本升级，etcd 也不支持跳过 `v3.5` 直接复用数据完成跨 minor 升级。
-本项目的 etcd 只保存可重建的 election/lease，开发环境一次性重建步骤见
-[`docs/etcd-member-failover.md`](docs/etcd-member-failover.md#3-从旧-etcd-集群升级)。
+## 系统架构
 
-部署命令：
+```mermaid
+flowchart LR
+    Client["API Client"] -->|"HTTP + Bearer Token"| API["Service: renice-scheduler-api"]
+    API -->|"load balance"| Schedulers["Scheduler Pods x3\n每个副本均提供控制 API"]
+
+    Schedulers <-->|"tasks / schedules / executions\nattempts / events"| PG["CloudNativePG x3"]
+    Schedulers <-->|"election / watch / lease"| ETCD["etcd x3"]
+    ETCD -->|"选出 1 个任期 Leader"| Leader["Leader Scheduler\n1 of 3"]
+    Leader -. "角色属于其中一个 Pod" .-> Schedulers
+
+    Workers["Worker Pods x3"] -->|"lease registration"| ETCD
+    Leader <-->|"gRPC bidi stream"| Workers
+    Workers -->|"HTTP task"| Target["Public HTTP Target"]
+
+    Prometheus["Prometheus"] -->|"scrape /metrics"| Schedulers
+    Prometheus -->|"scrape /metrics"| Workers
+    Grafana["Grafana"] -->|"PromQL"| Prometheus
+```
+
+PostgreSQL 是任务状态与审计事件的事实来源；etcd 不保存完整任务历史，只承担控制面选举、
+租约和发现。
+
+## Scheduler 架构
+
+```mermaid
+flowchart TD
+    Start["Start Scheduler"] --> Session["创建 etcd Session\nTTL 5 秒"]
+    Session --> Campaign["Campaign 阻塞等待 Leader 任期"]
+    Campaign -->|"等待期间 Session 过期"| Session
+    Campaign -->|"Elected"| Term["创建 leaderCtx"]
+
+    Term --> Watch["Watch Worker registry"]
+    Term --> Schedule["Schedule loop"]
+    Term --> Recovery["Recovery loop"]
+    Term --> Dispatch["Dispatch loop"]
+
+    Schedule --> Claim["FOR UPDATE SKIP LOCKED\n领取到期 schedule"]
+    Claim --> Materialize["同一事务创建 execution\n并推进 next_run_at"]
+
+    Dispatch --> Reserve["选择并预留 IDLE Worker"]
+    Reserve --> Attempt["创建 attempt + fencing token"]
+    Attempt --> Assignment["发送 TaskAssignment"]
+    Assignment -->|"Accepted ACK"| Running["MarkExecutionRunning"]
+    Running --> Result["持久化 Result 与审计事件"]
+
+    Recovery --> Expired["扫描 ACK / execution deadline"]
+    Expired --> Retry["终结旧 attempt\n或设置 next_dispatch_at"]
+    Retry --> Dispatch
+
+    Term -->|"Session lease lost"| LeaseLost["取消 leaderCtx"]
+    Term -->|"SIGTERM / shutdown"| Shutdown["取消进程 context"]
+    LeaseLost --> Clean["停止循环、关闭 Worker stream、清理任期状态"]
+    Shutdown --> Clean
+    Clean -->|"lease lost"| Session
+    Clean -->|"shutdown"| Exit["退出进程"]
+```
+
+旧 Leader 观察到租约丢失后会取消当前任期的 goroutine；数据库条件更新和 fencing token
+继续阻止过期 attempt 写入新状态。
+
+## Worker 架构
+
+```mermaid
+flowchart TD
+    subgraph WorkerPod["Worker Pod"]
+        Start["Start Worker"] --> Register["使用 etcd Lease 注册\nPod IP:9000"]
+        Start --> GRPC["监听 WorkerService.Connect"]
+        Stream["gRPC 双向流"] --> Heartbeat["每 2 秒上报 IDLE / BUSY\n及当前 execution"]
+        Stream --> Receive["接收 TaskAssignment"]
+    end
+
+    Register --> ETCD["etcd /workers registry"]
+    ETCD -->|"Watch"| Leader["Leader Scheduler"]
+    Leader -->|"Dial Pod IP:9000"| GRPC
+    GRPC --> Stream
+
+    Receive --> Validate["校验 ID、deadline、fencing token 和状态"]
+    Validate -->|"非法或 BUSY"| Reject["Rejected ACK"]
+    Validate -->|"可执行"| Accept["Accepted ACK"]
+    Accept --> Deadline["创建带 deadline 的 execution context"]
+    Deadline --> Executor["HTTP Executor"]
+    Executor --> Safety["SSRF 校验 / 禁止重定向\n响应体上限 / 稳定 Idempotency-Key"]
+    Safety --> Classify["completed / failed / timeout / cancelled\nretryable / permanent"]
+    Classify --> Result["回传 TaskResult + fencing token"]
+    Result --> Stream
+
+    Stream -->|"断连或取消"| Close["取消执行并释放连接状态"]
+```
+
+单个 Worker 同时只接受一个 assignment；执行状态由同一条 stream 的发送循环串行回传，
+避免并发 `Send` 和 BUSY 状态竞争。
+
+## 调度与一致性
+
+一次计划触发对应一个 `execution_id`，每次重试对应新的 attempt。Scheduler 在 PostgreSQL
+事务中写入 execution、attempt 和 execution event，并用以下机制控制重复和旧写入：
+
+| 机制 | 作用 |
+| --- | --- |
+| `Idempotency-Key` | 手动触发重放时返回原 execution |
+| `schedule_id + scheduled_at` 唯一约束 | 防止同一次计划被重复物化 |
+| attempt + deadline | 记录 ACK、运行、超时和重试过程 |
+| fencing token | 拒绝旧 Leader 或旧 attempt 的迟到结果 |
+| `FOR UPDATE SKIP LOCKED` | 多个 materializer 并发领取时避免阻塞和重复领取 |
+
+## 性能基线
+
+2026-07-31 在本地 PostgreSQL 环境物化 50,000 条到期 schedule：
+
+| Materializer | 吞吐量 | P50 | P95 | P99 | 重复 fire |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 364.26 executions/s | 2.6842 ms | 3.7993 ms | 4.6018 ms | 0 |
+| 2 | 622.17 executions/s | 3.1344 ms | 4.3986 ms | 5.2347 ms | 0 |
+| 4 | 1,266.86 executions/s | 3.0971 ms | 4.2073 ms | 4.9589 ms | 0 |
+
+9 组测试均满足 execution 数与 schedule 数一致、重复 fire 为 0、剩余到期任务为 0。
+完整环境、测试矩阵和 `EXPLAIN ANALYZE` 见
+[调度物化性能基线](docs/schedule-benchmark.md)。
+
+## 故障实验
+
+| 故障 | 关键结果 | 完整记录 |
+| --- | --- | --- |
+| Worker Pod 被删除 | attempt 1 超时，attempt 2 使用更大 fencing token 成功；总恢复至 success 43.237 s | [Worker 恢复](docs/worker-failure-recovery.md) |
+| Scheduler Leader 被删除 | 1.210 s 观测到新 Leader，新 Leader 回收旧 attempt 并完成重试 | [Leader 切换](docs/scheduler-leader-failover.md) |
+| etcd Raft Leader 被删除 | 两个 survivor 保持线性一致读写；35.640 s 观测到新 Leader，最终恢复 3/3 | [etcd 成员切换](docs/etcd-member-failover.md) |
+| PostgreSQL Primary 被删除 | 20.391 s 观测到 `-rw` 切换，故障前数据可读、故障后 execution 可写 | [PostgreSQL 切换](docs/postgres-primary-failover.md) |
+
+以上均为 Docker Desktop 单节点集群中的单次脚本轮询观测值，包含 Kubernetes 调度与取证开销，
+不代表生产 SLA。
+
+## 可观测性
+
+Scheduler 暴露 Leader、Worker 注册、派发和恢复指标；Worker 暴露连接状态、任务结果与执行时长。
+Prometheus 自动发现 Pod，Grafana datasource 和 Dashboard 由 ConfigMap 自动 provision。
+
+一次完整运行态验收中：
+
+- 3 个 Scheduler 与 3 个 Worker target 全部 `UP`；
+- `completed`、`failed`、`timeout` Counter 分别精确增加 1，其他 outcome 未变化；
+- Leader 侧注册 Worker 数完整观测到 `3 -> 2 -> 3`；
+- Active Leader 的 39/39 个 range 样本全部等于 1。
+
+![Grafana 运行态验收](docs/images/observability/grafana-overview.png)
+
+复现步骤和证据结构见
+[Prometheus 与 Grafana 运行态验收](docs/observability-validation.md)。
+
+## Kubernetes 部署
+
+发布清单使用 Kustomize + Argo CD。执行下面的命令前，需要有可用的 Kubernetes 集群和
+`kubectl`，并已通过 tag workflow 发布 `v0.0.1` tag 与同名 GHCR 镜像。真实
+`deploy/base/secret.yaml` 不提交到 Git，需要先从示例创建：
+
 ```bash
-# 1. 安装 CloudNativePG Operator
-kubectl apply --server-side -f https://raw.githubusercontent.com/cloudnative-pg/cloudnative-pg/release-1.30/releases/cnpg-1.30.0.yaml
+kubectl create namespace argocd --dry-run=client -o yaml | kubectl apply -f -
+kubectl apply -n argocd --server-side --force-conflicts -f \
+  https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+
+kubectl apply -f deploy/base/namespace.yaml
+cp deploy/base/secret.example.yaml deploy/base/secret.yaml
+# 将两个 change_me 替换为随机值
+kubectl apply -f deploy/base/secret.yaml
+
+kubectl apply --server-side -f \
+  https://raw.githubusercontent.com/cloudnative-pg/cloudnative-pg/release-1.30/releases/cnpg-1.30.0.yaml
 kubectl rollout status deployment/cnpg-controller-manager -n cnpg-system --timeout=300s
 
-# 2. 创建业务 Namespace 和 PostgreSQL Cluster
-kubectl apply -f deploy/base/namespace.yaml
-kubectl apply -f deploy/base/configmap.yaml
-# deploy/base/secret.yaml 不提交到 Git。
-# 首次部署时从 secret.example.yaml 复制一份，并把两个 change_me 替换为随机值。
-kubectl apply -f deploy/base/secret.yaml
-kubectl apply -f deploy/base/postgres.yaml
-kubectl wait --for=condition=Ready cluster/renice-scheduler-postgres -n renice-scheduler --timeout=300s
-
-# 3. 执行数据库 migration
-kubectl delete job renice-scheduler-migrate -n renice-scheduler --ignore-not-found
-kubectl apply -f deploy/jobs/migrate.yaml
-kubectl wait --for=condition=complete job/renice-scheduler-migrate -n renice-scheduler --timeout=300s
-kubectl logs -n renice-scheduler job/renice-scheduler-migrate
-
-# 4. migration 成功后才能启动 Scheduler 和 Worker
-kubectl apply -k deploy/overlays/dev
-kubectl rollout status deployment/renice-scheduler-scheduler -n renice-scheduler
-kubectl rollout status deployment/renice-scheduler-worker -n renice-scheduler
-kubectl rollout status deployment/renice-scheduler-prometheus -n renice-scheduler
-kubectl rollout status deployment/renice-scheduler-grafana -n renice-scheduler
+kubectl apply -f deploy/argocd/application-release.yaml
 ```
 
-`deploy/base/secret.example.yaml` 只说明 Secret 的字段结构，不在
-`kustomization.yaml` 中自动部署，也不应写入真实密钥。
+Argo CD 同步顺序：
 
-## Prometheus 与 Grafana
+```text
+Namespace -> ConfigMap -> etcd / PostgreSQL -> migration -> Scheduler / Worker / observability
+```
 
-`deploy/overlays/dev` 已包含完整的可观测性部署。Prometheus 会在
-`renice-scheduler` Namespace 内自动发现并抓取 Scheduler、Worker Pod 的
-`/metrics`；Grafana 的 Prometheus datasource 和 `Renice Scheduler Overview`
-dashboard 均通过 provisioning 自动创建，不需要进入 UI 手工配置。
+Migration 使用 `Sync` Hook 和 sync wave。迁移失败会阻止业务 Deployment 进入后续 wave；
+成功后 Job 自动清理。发布 Application 固定跟踪 Git tag `v0.0.1`，工作负载使用
+`ghcr.io/ice-awa/renice-scheduler-server:v0.0.1`。
 
-开发环境访问 Grafana：
+查看同步与运行状态：
 
 ```bash
-kubectl port-forward -n renice-scheduler \
-  service/renice-scheduler-grafana 3000:3000
+kubectl get applications -n argocd renice-scheduler
+kubectl get pods -n renice-scheduler
+kubectl logs -n renice-scheduler -l app=renice-scheduler-scheduler --tail=100
 ```
 
-随后访问 `http://127.0.0.1:3000`。开发配置启用了匿名 Viewer，并关闭 dashboard
-编辑；不要直接把这个 Grafana Service 暴露到公网。需要检查 Prometheus targets 时：
-
-```bash
-kubectl port-forward -n renice-scheduler \
-  service/renice-scheduler-prometheus 9090:9090
-```
-
-访问 `http://127.0.0.1:9090/targets`，应看到 Scheduler 和 Worker targets 为 `UP`。
-Prometheus 使用 PVC 保存 7 天数据；Grafana 的 datasource 和 dashboard 来自 Git 中的
-ConfigMap，因此删除并重建 Grafana Pod 后会自动恢复。
-
-## 最小控制 API
-
-控制 API 运行在 Scheduler Pod 的 `8080` 端口。每个 Scheduler 副本都能处理
-API 请求，但只有 etcd 选出的 Leader 会执行调度循环。开发环境可先转发端口：
+本地访问控制 API 和 Grafana：
 
 ```bash
 kubectl port-forward -n renice-scheduler service/renice-scheduler-api 8080:8080
-export ADMIN_API_KEY='replace-with-a-random-secret'
+kubectl port-forward -n renice-scheduler service/renice-scheduler-grafana 3000:3000
 ```
 
-创建一个 HTTP 任务：
+## 发布镜像
 
-```bash
-curl -X POST http://127.0.0.1:8080/api/v1/tasks \
-  -H "Authorization: Bearer ${ADMIN_API_KEY}" \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "name": "example health check",
-    "task_type": "http",
-    "payload": {
-      "url": "https://example.com/",
-      "method": "GET"
-    },
-    "timeout_seconds": 30,
-    "max_attempts": 3,
-    "retry_backoff_seconds": 5
-  }'
+推送符合 `vMAJOR.MINOR.PATCH`（可带预发布后缀）的 Git tag 后，GitHub Actions 会验证
+Go 测试与构建，并自动发布：
+
+```text
+ghcr.io/ice-awa/renice-scheduler-server:<git-tag>
+ghcr.io/ice-awa/renice-scheduler-server:latest
 ```
 
-为任务创建一次性计划。`run_at` 使用 RFC3339 时间，并且必须晚于当前时间：
+例如：
 
 ```bash
-curl -X POST http://127.0.0.1:8080/api/v1/tasks/<task_id>/schedules \
-  -H "Authorization: Bearer ${ADMIN_API_KEY}" \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "schedule_type": "once",
-    "run_at": "2026-07-30T16:00:00+08:00"
-  }'
-```
-
-到达 `run_at` 后，当前 Leader 会从 PostgreSQL 原子领取该计划并生成一条
-`pending` execution。一次性计划随后被关闭；Scheduler 重启或并发扫描不会为
-同一个 `schedule_id + scheduled_at` 重复生成 execution。
-
-为任务创建周期计划。当前只接受标准五字段 Cron，`timezone` 使用 IANA 时区名；
-省略时默认为 `Asia/Shanghai`：
-
-```bash
-curl -X POST http://127.0.0.1:8080/api/v1/tasks/<task_id>/schedules \
-  -H "Authorization: Bearer ${ADMIN_API_KEY}" \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "schedule_type": "cron",
-    "cron_expression": "*/5 * * * *",
-    "timezone": "Asia/Shanghai"
-  }'
-```
-
-每次触发后，Leader 会在创建 `pending` execution 的同一事务中推进
-`next_run_at`。当前停机补偿采用 coalesce 策略：如果 Scheduler 停机期间错过多次
-触发，恢复后只为最早的未处理 fire 创建一条 execution，再从恢复时刻计算下一次
-未来触发，避免瞬间灌入大量补偿任务。
-
-使用响应中的 `id`（即 `task_id`）手动触发一次执行。相同的
-`Idempotency-Key` 重复请求
-会返回同一条 execution，而不会重复创建：
-
-```bash
-curl -X POST http://127.0.0.1:8080/api/v1/tasks/<task_id>/executions \
-  -H "Authorization: Bearer ${ADMIN_API_KEY}" \
-  -H 'Idempotency-Key: manual-demo-001'
-```
-
-使用触发响应中的 `id`（即 `execution_id`）查询 execution、attempt 和审计事件时间线：
-
-```bash
-curl http://127.0.0.1:8080/api/v1/executions/<execution_id> \
-  -H "Authorization: Bearer ${ADMIN_API_KEY}"
-```
-
-## Worker 故障恢复实验
-
-仓库提供了一个可重复的故障注入脚本：它会在 attempt 运行期间强制删除对应的
-Worker Pod，并验证 deadline recovery、重试 attempt、fencing token 递增和手动触发
-幂等性。该脚本具有破坏性，只能在开发或专用实验集群运行。
-
-实验前置条件、命令、断言和证据文件说明见
-[`docs/worker-failure-recovery.md`](docs/worker-failure-recovery.md)。
-
-## Scheduler Leader 故障切换实验
-
-Scheduler 使用 Kubernetes Pod 名作为 etcd election value 和数据库 execution event 的
-`actor_id`。仓库提供了 Leader failover 脚本：它会定位并强制删除当前 Leader Pod，
-等待另一个 Scheduler 接任，然后验证新 Leader 完成 attempt recovery、重新派发、
-fencing token 递增和幂等重放。
-
-该脚本具有破坏性，只能在开发或专用实验集群运行。前置条件、命令、安全检查、证据
-文件、实测记录与实验边界见
-[`docs/scheduler-leader-failover.md`](docs/scheduler-leader-failover.md)。
-
-## etcd 成员故障切换实验
-
-基础部署包含三个持有独立 PVC 的 etcd member。仓库提供 Raft Leader 故障注入脚本：
-它会定位并删除真实的 etcd Leader Pod，在 replacement 暂缓创建期间验证两个 survivor
-仍能形成 quorum、完成 KV 写入，并确认 Scheduler election 与 Worker registry 可读；
-随后验证同名 Pod 复用原 PVC/member ID 回归，最后完成一条真实 HTTP execution。
-
-该脚本具有破坏性，只能在开发或专用实验集群运行。集群结构、旧集群升级步骤、运行
-命令、证据文件和实验边界见
-[`docs/etcd-member-failover.md`](docs/etcd-member-failover.md)。
-
-2026-07-31 使用 etcd `v3.6.12` 在 Docker Desktop 单节点集群完成复测：删除真实
-Raft Leader 后，脚本在 `35640 ms` 观测到新 Leader，在 `71153 ms` 观测到三成员
-全部恢复；十项断言全部通过，包括旧进程终止、旧 endpoint 不可达、两成员窗口内
-线性一致 KV 写读、原 PVC/member ID 回归，以及恢复后的 HTTP execution 成功。
-这些是单次脚本轮询观测值，不代表实际 Raft 选举耗时或多节点生产 SLA。
-
-## CloudNativePG Primary 故障切换实验
-
-仓库提供 PostgreSQL Primary 故障注入脚本：它会在故障前完成一条真实 HTTP
-execution，定位并强制删除 `<cluster>-rw` 当前指向的 Primary Pod，等待 CloudNativePG
-切换写入口，并在 Scheduler/Worker 业务容器身份不变的前提下验证旧 execution 可读、
-新 execution 可写，最后确认集群恢复 `3/3 healthy` 和同步复制。
-
-该脚本具有破坏性，只能在开发或专用实验集群运行。运行方式、确认开关、证据文件、
-pgxpool 恢复原理和单节点实验边界见
-[`docs/postgres-primary-failover.md`](docs/postgres-primary-failover.md)。
-
-2026-08-01 在 Docker Desktop 单节点 Kubernetes 开发集群完成实测：强制删除
-`renice-scheduler-postgres-1` 后，CloudNativePG 将 Primary 切换到
-`renice-scheduler-postgres-2`。脚本分别在 `20391 ms`、`22065 ms` 和 `33043 ms`
-观测到新 Primary 与 `-rw` endpoint 一致、控制 API readiness 恢复以及集群回到
-`3/3 healthy`；十项断言全部通过，包括故障前数据仍可读、故障后新 execution 成功、
-同步复制恢复，以及 Scheduler/Worker 业务容器进程身份不变。这些值是单次轮询观测
-上界，不代表纯 PostgreSQL promotion 耗时或生产 SLA。
-
-如需使用 Argo CD 部署，则需要先创建 namespace 并下载 ArgoCD
-```bash
-kubectl create namespace argocd --dry-run=client -o yaml | kubectl apply -f -
-kubectl apply -n argocd --server-side --force-conflicts -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+git tag -a v0.0.1 -m "release: v0.0.1"
+git push origin v0.0.1
 ```
