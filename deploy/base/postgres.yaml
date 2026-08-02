@@ -1,0 +1,34 @@
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: renice-scheduler-postgres
+  namespace: renice-scheduler
+  annotations:
+    argocd.argoproj.io/sync-wave: "-10"
+spec:
+  instances: 3
+  imageName: ghcr.io/cloudnative-pg/postgresql:18.4-system-trixie
+  bootstrap:
+    initdb:
+      database: renice_scheduler
+      owner: renice_scheduler
+      encoding: UTF8
+      dataChecksums: true
+  storage:
+    size: 5Gi
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+  affinity:
+    enablePodAntiAffinity: true
+    topologyKey: kubernetes.io/hostname
+    podAntiAffinityType: preferred
+  postgresql:
+    synchronous:
+      method: any
+      number: 1
+      dataDurability: required

@@ -1,0 +1,144 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: renice-scheduler-etcd
+  namespace: renice-scheduler
+  annotations:
+    argocd.argoproj.io/sync-wave: "-10"
+spec:
+  selector:
+    app: renice-scheduler-etcd
+  ports:
+    - name: client
+      port: 2379
+      targetPort: client
+---
+# StatefulSet 需要 Headless Service 为每个成员提供稳定的 Pod DNS。
+# publishNotReadyAddresses 允许成员在 readiness 通过前互相发现并组成 quorum。
+apiVersion: v1
+kind: Service
+metadata:
+  name: renice-scheduler-etcd-peer
+  namespace: renice-scheduler
+  annotations:
+    argocd.argoproj.io/sync-wave: "-10"
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: renice-scheduler-etcd
+  ports:
+    - name: client
+      port: 2379
+      targetPort: client
+    - name: peer
+      port: 2380
+      targetPort: peer
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: renice-scheduler-etcd
+  namespace: renice-scheduler
+  annotations:
+    argocd.argoproj.io/sync-wave: "-10"
+spec:
+  serviceName: renice-scheduler-etcd-peer
+  replicas: 3
+  # OrderedReady 会等待 0 号成员 Ready 后才创建 1 号成员，但三成员集群需要
+  # 至少两个成员同时启动才能形成 quorum，因此这里必须并行创建。
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: renice-scheduler-etcd
+  template:
+    metadata:
+      labels:
+        app: renice-scheduler-etcd
+    spec:
+      terminationGracePeriodSeconds: 30
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app: renice-scheduler-etcd
+      containers:
+        - name: etcd
+          image: quay.io/coreos/etcd:v3.6.12@sha256:702d7b4881c6da8e66ae010cb9fb11b20076d4842da63fa2259425e5a351f5b6
+          command: ["/usr/local/bin/etcd"]
+          args:
+            - --name=$(POD_NAME)
+            - --data-dir=/var/lib/etcd
+            - --listen-client-urls=http://0.0.0.0:2379
+            - --advertise-client-urls=http://$(POD_NAME).renice-scheduler-etcd-peer:2379
+            - --listen-peer-urls=http://0.0.0.0:2380
+            - --initial-advertise-peer-urls=http://$(POD_NAME).renice-scheduler-etcd-peer:2380
+            - --initial-cluster=renice-scheduler-etcd-0=http://renice-scheduler-etcd-0.renice-scheduler-etcd-peer:2380,renice-scheduler-etcd-1=http://renice-scheduler-etcd-1.renice-scheduler-etcd-peer:2380,renice-scheduler-etcd-2=http://renice-scheduler-etcd-2.renice-scheduler-etcd-peer:2380
+            - --initial-cluster-state=new
+            - --initial-cluster-token=renice-scheduler-etcd-cluster
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          ports:
+            - name: client
+              containerPort: 2379
+            - name: peer
+              containerPort: 2380
+          startupProbe:
+            exec:
+              command:
+                - /usr/local/bin/etcdctl
+                - --endpoints=http://127.0.0.1:2379
+                - --command-timeout=2s
+                - endpoint
+                - health
+            periodSeconds: 2
+            timeoutSeconds: 3
+            failureThreshold: 30
+          readinessProbe:
+            exec:
+              command:
+                - /usr/local/bin/etcdctl
+                - --endpoints=http://127.0.0.1:2379
+                - --command-timeout=2s
+                - endpoint
+                - health
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          # liveness 只判断进程是否仍在监听，避免失去 quorum 时反复重启全部成员。
+          livenessProbe:
+            tcpSocket:
+              port: client
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          volumeMounts:
+            - name: etcd-data
+              mountPath: /var/lib/etcd
+  volumeClaimTemplates:
+    - metadata:
+        name: etcd-data
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 1Gi
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: renice-scheduler-etcd
+  namespace: renice-scheduler
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: renice-scheduler-etcd

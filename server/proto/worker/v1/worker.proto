@@ -1,0 +1,87 @@
+syntax = "proto3";
+
+package worker.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/ICE-awa/renice-scheduler/gen/worker/v1;workerv1";
+
+enum WorkerState {
+  WORKER_STATE_UNSPECIFIED = 0;
+  WORKER_STATE_IDLE = 1;
+  WORKER_STATE_BUSY = 2;
+}
+
+message TaskAssignment {
+  string task_id = 1;
+  string execution_id = 2;
+  string attempt_id = 3;
+  int64 fencing_token = 4;
+  string task_type = 5;
+  bytes payload = 6;
+  google.protobuf.Timestamp deadline_at = 7;
+}
+
+enum AssignmentAckStatus {
+  ASSIGNMENT_ACK_STATUS_UNSPECIFIED = 0;
+  ASSIGNMENT_ACK_STATUS_ACCEPTED = 1;
+  ASSIGNMENT_ACK_STATUS_REJECTED = 2;
+}
+
+message AssignmentAck {
+  string execution_id = 1;
+  string attempt_id = 2;
+  int64 fencing_token = 3;
+  AssignmentAckStatus status = 4;
+  string reason = 5;
+}
+
+message HeartBeat {
+  WorkerState state = 1;
+  string current_execution_id = 2;
+  string current_attempt_id = 3;
+  int64 current_fencing_token = 4;
+}
+
+enum TaskResultStatus {
+  TASK_RESULT_STATUS_UNSPECIFIED = 0;
+  TASK_RESULT_STATUS_COMPLETED = 1;
+  TASK_RESULT_STATUS_FAILED = 2;
+  TASK_RESULT_STATUS_TIMEOUT = 3;
+  TASK_RESULT_STATUS_CANCELLED = 4;
+}
+
+enum FailureDisposition {
+  FAILURE_DISPOSITION_UNSPECIFIED = 0;
+  FAILURE_DISPOSITION_RETRYABLE = 1;
+  FAILURE_DISPOSITION_PERMANENT = 2;
+}
+
+message TaskResult {
+  string execution_id = 1;
+  string attempt_id = 2;
+  int64 fencing_token = 3;
+  TaskResultStatus status = 4;
+  bytes output = 5;
+  string error = 6;
+  FailureDisposition failure_disposition = 7;
+}
+
+message SchedulerMessage {
+  oneof body {
+    TaskAssignment assignment = 1;
+  }
+}
+
+message WorkerMessage {
+  string worker_id = 1;
+  oneof body {
+    HeartBeat heartbeat = 2;
+    AssignmentAck ack = 3;
+    TaskResult result = 4;
+  }
+}
+
+service WorkerService {
+  rpc Connect(stream SchedulerMessage) returns (stream WorkerMessage);
+}
